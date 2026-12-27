@@ -14,6 +14,7 @@ import (
 	"github.com/asumi39/chaka-core/overlay"
 	v1 "github.com/asumi39/chaka-core/protocol/v1"
 	"github.com/asumi39/chaka-core/sub"
+	"github.com/asumi39/chaka-core/sysproxy"
 	"github.com/asumi39/chaka-core/tailscale"
 )
 
@@ -103,6 +104,8 @@ type Controller struct {
 	subClient      *sub.Client
 	tsMgr          *tailscale.Manager
 	kernel         Kernel
+	sysProxy       sysproxy.Manager
+	mixedPort      int
 	controllerAddr string
 
 	connected    bool
@@ -120,6 +123,8 @@ type Controller struct {
 type Options struct {
 	DataDir        string
 	Kernel         Kernel
+	SysProxy       sysproxy.Manager
+	MixedPort      int
 	SubClient      *sub.Client
 	SystemTS       *tailscale.SystemDriver
 	ControllerAddr string
@@ -135,6 +140,12 @@ func NewController(opts Options) (*Controller, error) {
 	if opts.Kernel == nil {
 		opts.Kernel = NewStubKernel()
 	}
+	if opts.SysProxy == nil {
+		opts.SysProxy = sysproxy.NoopManager{}
+	}
+	if opts.MixedPort <= 0 {
+		opts.MixedPort = sysproxy.DefaultMixedPort
+	}
 	if opts.SubClient == nil {
 		opts.SubClient = sub.NewClient()
 	}
@@ -147,6 +158,8 @@ func NewController(opts Options) (*Controller, error) {
 		subClient:      opts.SubClient,
 		tsMgr:          tsMgr,
 		kernel:         opts.Kernel,
+		sysProxy:       opts.SysProxy,
+		mixedPort:      opts.MixedPort,
 		controllerAddr: opts.ControllerAddr,
 		mode:           v1.ModeRule,
 		tunnelMode:     v1.TunnelSystemProxy,
@@ -236,6 +249,14 @@ func (c *Controller) snapshotLocked() v1.StateSnapshot {
 			tray = v1.TrayProxy
 		}
 	}
+	groups := c.groups
+	if groups == nil {
+		groups = []v1.NodeGroup{}
+	}
+	tailnets := tsList.Profiles
+	if tailnets == nil {
+		tailnets = []v1.TailnetProfile{}
+	}
 	return v1.StateSnapshot{
 		Connected:    c.connected,
 		TrayState:    tray,
@@ -250,8 +271,8 @@ func (c *Controller) snapshotLocked() v1.StateSnapshot {
 			LastRefreshUnix:    c.account.LastRefreshUnix,
 			Quota:              c.account.Quota,
 		},
-		Groups:          c.groups,
-		Tailnets:        tsList.Profiles,
+		Groups:          groups,
+		Tailnets:        tailnets,
 		ActiveTailnetID: tsList.ActiveID,
 		SystemTSAvail:   tsList.SystemAvailable,
 		LastError:       c.lastError,
@@ -323,11 +344,21 @@ func (c *Controller) RefreshAccount(ctx context.Context) (v1.StateSnapshot, erro
 	return c.BindAccount(ctx, fmt.Sprintf("%s/sub/%s/%s", base, tok, sub.DefaultAliasFile))
 }
 
+func (c *Controller) syncSysProxyLocked() error {
+	if c.connected && c.tunnelMode == v1.TunnelSystemProxy {
+		ov := c.tsMgr.ActiveOverlay()
+		isSystemTS := ov != nil && ov.Driver == string(v1.DriverSystem)
+		return c.sysProxy.Enable("127.0.0.1", c.mixedPort, sysproxy.DefaultBypassDomains(isSystemTS))
+	}
+	return c.sysProxy.Disable()
+}
+
 // UnbindAccount clears credentials and disconnects the proxy.
 func (c *Controller) UnbindAccount() v1.StateSnapshot {
 	c.mu.Lock()
 	_ = c.kernel.Stop()
 	c.connected = false
+	_ = c.syncSysProxyLocked()
 	c.account = persistedAccount{}
 	c.baseYAML = nil
 	c.groups = nil
@@ -360,7 +391,11 @@ func (c *Controller) Connect() (v1.StateSnapshot, error) {
 		return snap, err
 	}
 	c.connected = true
-	c.lastError = ""
+	if spErr := c.syncSysProxyLocked(); spErr != nil {
+		c.lastError = spErr.Error()
+	} else {
+		c.lastError = ""
+	}
 	snap := c.snapshotLocked()
 	c.mu.Unlock()
 	c.notify(snap)
@@ -372,6 +407,7 @@ func (c *Controller) Disconnect() v1.StateSnapshot {
 	c.mu.Lock()
 	_ = c.kernel.Stop()
 	c.connected = false
+	_ = c.syncSysProxyLocked()
 	snap := c.snapshotLocked()
 	c.mu.Unlock()
 	c.notify(snap)
@@ -400,6 +436,9 @@ func (c *Controller) SetMode(p v1.SetModeParams) (v1.StateSnapshot, error) {
 		var cfg []byte
 		if cfg, err = c.compileLocked(); err == nil {
 			err = c.kernel.Reload(cfg)
+		}
+		if spErr := c.syncSysProxyLocked(); spErr != nil && err == nil {
+			err = spErr
 		}
 	}
 	snap := c.snapshotLocked()
@@ -499,6 +538,9 @@ func (c *Controller) SwitchTailnet(id string) (v1.StateSnapshot, error) {
 		if cfg, err = c.compileLocked(); err == nil {
 			err = c.kernel.Reload(cfg)
 		}
+		if spErr := c.syncSysProxyLocked(); spErr != nil && err == nil {
+			err = spErr
+		}
 	}
 	snap := c.snapshotLocked()
 	c.mu.Unlock()
@@ -517,6 +559,9 @@ func (c *Controller) DisconnectTailnet() (v1.StateSnapshot, error) {
 		var cfg []byte
 		if cfg, err = c.compileLocked(); err == nil {
 			err = c.kernel.Reload(cfg)
+		}
+		if spErr := c.syncSysProxyLocked(); spErr != nil && err == nil {
+			err = spErr
 		}
 	}
 	snap := c.snapshotLocked()

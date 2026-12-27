@@ -186,6 +186,25 @@ def export_macos(master_rgb):
         )
     copy_tray(os.path.join(assets, "Tray"))
 
+    # Render crisp Retina 36x36px monochrome black template PNGs for MenuBarExtra
+    res_dir = os.path.join(CHAKA_ROOT, "chaka-macos", "Sources", "ChakaMacOS", "Resources")
+    os.makedirs(res_dir, exist_ok=True)
+    tray_map = {
+        "chaka-tray-off.svg": "tray-off@2x.png",
+        "chaka-tray-proxy.svg": "tray-proxy@2x.png",
+        "chaka-tray-tailnet.svg": "tray-proxy_tailnet@2x.png",
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        for src_name, dst_name in tray_map.items():
+            svg_txt = open(os.path.join(BRAND_DIR, src_name), encoding="utf-8").read()
+            svg_black = svg_txt.replace("currentColor", "#000000")
+            tmp_svg = os.path.join(tmp, src_name)
+            open(tmp_svg, "w", encoding="utf-8").write(svg_black)
+            subprocess.run(
+                ["rsvg-convert", "-w", "36", "-h", "36", "-o", os.path.join(res_dir, dst_name), tmp_svg],
+                check=True,
+            )
+
 
 def export_windows(master_rgb):
     assets = os.path.join(CHAKA_ROOT, "chaka-windows", "assets")

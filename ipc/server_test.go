@@ -1,0 +1,133 @@
+package ipc
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"net"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/asumi39/chaka-core/engine"
+	v1 "github.com/asumi39/chaka-core/protocol/v1"
+)
+
+func sendRPC(t *testing.T, conn net.Conn, id, method string, params any) v1.Response {
+	t.Helper()
+	var rawParams json.RawMessage
+	if params != nil {
+		b, err := json.Marshal(params)
+		if err != nil {
+			t.Fatalf("marshal params: %v", err)
+		}
+		rawParams = b
+	}
+	reqBytes, err := json.Marshal(v1.Request{
+		ID:      id,
+		Version: v1.Version,
+		Method:  method,
+		Params:  rawParams,
+	})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	if _, err := conn.Write(append(reqBytes, '\n')); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	line, err := bufio.NewReader(conn).ReadBytes('\n')
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	var resp v1.Response
+	if err := json.Unmarshal(line, &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	return resp
+}
+
+func TestUnixSocketRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "chaka.sock")
+	ctrl, err := engine.NewController(engine.Options{
+		DataDir: dir,
+		Kernel:  engine.NewStubKernel(),
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := NewServer(ctrl)
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.ListenUnix(ctx, sock)
+	}()
+
+	var conn net.Conn
+	for i := 0; i < 40; i++ {
+		conn, err = net.Dial("unix", sock)
+		if err == nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("dial unix socket failed: %v", err)
+	}
+	defer conn.Close()
+
+	// core.version
+	vResp := sendRPC(t, conn, "1", "core.version", nil)
+	if vResp.Error != nil {
+		t.Fatalf("core.version error: %+v", vResp.Error)
+	}
+
+	// state.get
+	sResp := sendRPC(t, conn, "2", "state.get", nil)
+	if sResp.Error != nil {
+		t.Fatalf("state.get error: %+v", sResp.Error)
+	}
+
+	// tailnet.addEmbedded -> tailnet.switch -> tailnet.disconnect
+	addResp := sendRPC(t, conn, "3", "tailnet.addEmbedded", v1.AddEmbeddedTailnetParams{
+		Name:         "Home",
+		Hostname:     "chaka-mac",
+		AcceptRoutes: true,
+	})
+	if addResp.Error != nil {
+		t.Fatalf("tailnet.addEmbedded error: %+v", addResp.Error)
+	}
+	rawProf, _ := json.Marshal(addResp.Result)
+	var prof v1.TailnetProfile
+	_ = json.Unmarshal(rawProf, &prof)
+	if prof.ID == "" || prof.Name != "Home" {
+		t.Fatalf("unexpected profile: %+v", prof)
+	}
+
+	swResp := sendRPC(t, conn, "4", "tailnet.switch", v1.TailnetIDParams{ID: prof.ID})
+	if swResp.Error != nil {
+		t.Fatalf("tailnet.switch error: %+v", swResp.Error)
+	}
+	rawSnap, _ := json.Marshal(swResp.Result)
+	var snap v1.StateSnapshot
+	_ = json.Unmarshal(rawSnap, &snap)
+	if snap.ActiveTailnetID != prof.ID {
+		t.Fatalf("expected activeTailnetId=%q, got %q", prof.ID, snap.ActiveTailnetID)
+	}
+
+	dcResp := sendRPC(t, conn, "5", "tailnet.disconnect", nil)
+	if dcResp.Error != nil {
+		t.Fatalf("tailnet.disconnect error: %+v", dcResp.Error)
+	}
+	rawSnap2, _ := json.Marshal(dcResp.Result)
+	var snap2 v1.StateSnapshot
+	_ = json.Unmarshal(rawSnap2, &snap2)
+	if snap2.ActiveTailnetID != "" {
+		t.Fatalf("expected cleared activeTailnetId, got %q", snap2.ActiveTailnetID)
+	}
+
+	cancel()
+	<-done
+}
