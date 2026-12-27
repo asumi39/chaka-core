@@ -104,7 +104,24 @@ All platforms render the same six stacked regions inside one unified view:
 
 ---
 
-## 6. Anti-Patterns (Do Not Reintroduce)
+## 6. Localization
+
+All Chaka clients support three canonical UI locales plus system auto-detection, matching `cdn.asumi.xyz`:
+
+- `system` (default): resolves from OS preferred languages (`zh-Hant` / `zh-TW` / `zh-HK` / `zh-MO` → `zh-Hant`; `zh-Hans` / `zh-CN` / `zh-SG` / bare `zh` → `zh-Hans`; `en*` → `en`; fallback `en`).
+- `en`: English (`English`)
+- `zh-Hans`: Simplified Chinese (`简体中文`)
+- `zh-Hant`: Traditional Chinese (`繁體中文`)
+
+Rules:
+- Language names always appear in their own script (`English`, `简体中文`, `繁體中文`); `Follow System` localizes to the active locale.
+- All locale tables enforce strict key parity and identical placeholder counts via unit tests.
+- Region group labels (`us_direct`, `jp_direct`, `jp_residential`, `cf_relay`, `other`) and protocol subtitles localize client-side from structured backend IDs rather than parsing display text.
+- Redundant inline tags (e.g., `Residential` / `家宽` under `Japan Residential` / `日本家宽`) suppress against both raw and localized group headers.
+
+---
+
+## 7. Anti-Patterns (Do Not Reintroduce)
 
 - Blurred radial halos, neon shadows, or ambient background fog.
 - Gradient card borders, gradient progress bars, or gradient buttons.
