@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="miter">
+  <!-- Tray state: off (disconnected) -->
+  <path d="M8 2H16V5H19V8H22V16H19V19H16V22H8V19H5V16H2V8H5V5H8Z"/>
+  <rect x="9" y="9" width="6" height="6"/>
+</svg>

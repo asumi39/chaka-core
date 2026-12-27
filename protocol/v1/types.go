@@ -1,0 +1,203 @@
+// Package v1 defines the canonical Chaka IPC/FFI protocol contract ("1.0")
+// shared across chaka-core and all five native client repositories.
+package v1
+
+import "encoding/json"
+
+const (
+	Version           = "1.0"
+	MinMihomoVersion  = "1.19.13"
+	DefaultProxyGroup = "PROXY"
+)
+
+// TrayState maps directly to the 3-state monochrome Chakana tray icon system.
+type TrayState string
+
+const (
+	TrayOff          TrayState = "off"
+	TrayProxy        TrayState = "proxy"
+	TrayProxyTailnet TrayState = "proxy_tailnet"
+)
+
+// ProxyMode controls rule-based vs global routing.
+type ProxyMode string
+
+const (
+	ModeRule   ProxyMode = "rule"
+	ModeGlobal ProxyMode = "global"
+)
+
+// TunnelMode controls desktop/mobile traffic capture mode.
+type TunnelMode string
+
+const (
+	TunnelSystemProxy TunnelMode = "system_proxy"
+	TunnelTUN         TunnelMode = "tun"
+)
+
+// TailnetDriver identifies how a Tailnet profile is executed.
+type TailnetDriver string
+
+const (
+	DriverEmbedded TailnetDriver = "embedded"
+	DriverSystem   TailnetDriver = "system"
+)
+
+// Request is the JSON-RPC v1 request envelope.
+type Request struct {
+	ID      string          `json:"id"`
+	Version string          `json:"version"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+// Response is the JSON-RPC v1 response envelope.
+type Response struct {
+	ID      string    `json:"id"`
+	Version string    `json:"version"`
+	Result  any       `json:"result,omitempty"`
+	Error   *RPCError `json:"error,omitempty"`
+}
+
+// RPCError carries structured failure codes across IPC/FFI.
+type RPCError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+// VersionInfo is returned by core.version.
+type VersionInfo struct {
+	CoreVersion      string `json:"coreVersion"`
+	ProtocolVersion  string `json:"protocolVersion"`
+	MinMihomoVersion string `json:"minMihomoVersion"`
+	KernelMode       string `json:"kernelMode"`
+}
+
+// AccountInfo holds non-secret subscription metadata shown in UI.
+type AccountInfo struct {
+	Bound              bool   `json:"bound"`
+	BaseURL            string `json:"baseUrl,omitempty"`
+	Title              string `json:"title,omitempty"`
+	UpdateIntervalSecs int    `json:"updateIntervalSecs,omitempty"`
+	LastRefreshUnix    int64  `json:"lastRefreshUnix,omitempty"`
+	Quota              Quota  `json:"quota"`
+}
+
+// Quota represents parsed subscription-userinfo metrics (UTC monthly period).
+type Quota struct {
+	UploadBytes   int64 `json:"uploadBytes"`
+	DownloadBytes int64 `json:"downloadBytes"`
+	TotalBytes    int64 `json:"totalBytes"` // 0 = unlimited
+	ExpireUnix    int64 `json:"expireUnix"` // 0 = no expiry
+}
+
+// NodeItem describes a single proxy node.
+type NodeItem struct {
+	Name    string `json:"name"`
+	DelayMs int    `json:"delayMs,omitempty"` // 0 = untested, -1 = unreachable
+}
+
+// NodeGroup groups catalog nodes for the minimal main screen.
+type NodeGroup struct {
+	ID    string     `json:"id"` // us_direct | jp_direct | jp_residential | cf_relay | other
+	Label string     `json:"label"`
+	Nodes []NodeItem `json:"nodes"`
+}
+
+// TailnetProfile represents a single switchable Tailnet (embedded or system).
+type TailnetProfile struct {
+	ID                     string        `json:"id"`
+	Name                   string        `json:"name"`
+	Driver                 TailnetDriver `json:"driver"`
+	Hostname               string        `json:"hostname,omitempty"`
+	ControlURL             string        `json:"controlUrl,omitempty"`
+	AcceptRoutes           bool          `json:"acceptRoutes"`
+	ExitNode               string        `json:"exitNode,omitempty"`
+	ExitNodeAllowLanAccess bool          `json:"exitNodeAllowLanAccess,omitempty"`
+	SubnetRoutes           []string      `json:"subnetRoutes,omitempty"`
+	IPs                    []string      `json:"ips,omitempty"`
+	Active                 bool          `json:"active"`
+	AuthURL                string        `json:"authUrl,omitempty"`
+	Status                 string        `json:"status,omitempty"` // idle | starting | needs_auth | connected | error
+}
+
+// StateSnapshot is the single source of truth rendered by all UI clients.
+type StateSnapshot struct {
+	Connected       bool             `json:"connected"`
+	TrayState       TrayState        `json:"trayState"`
+	Mode            ProxyMode        `json:"mode"`
+	TunnelMode      TunnelMode       `json:"tunnelMode"`
+	SelectedNode    string           `json:"selectedNode"`
+	Account         AccountInfo      `json:"account"`
+	Groups          []NodeGroup      `json:"groups"`
+	Tailnets        []TailnetProfile `json:"tailnets"`
+	ActiveTailnetID string           `json:"activeTailnetId,omitempty"`
+	SystemTSAvail   bool             `json:"systemTailscaleAvailable"`
+	LastError       string           `json:"lastError,omitempty"`
+	UpdatedAtUnix   int64            `json:"updatedAtUnix"`
+}
+
+// --- Request parameter structs ---
+
+type BindAccountParams struct {
+	Input string `json:"input"` // /sub/<token>, alias URL, asumi://bind?..., or raw token
+}
+
+type SetModeParams struct {
+	Mode       ProxyMode  `json:"mode,omitempty"`
+	TunnelMode TunnelMode `json:"tunnelMode,omitempty"`
+}
+
+type SelectNodeParams struct {
+	Group string `json:"group,omitempty"` // defaults to PROXY
+	Node  string `json:"node"`
+}
+
+type TestDelaysParams struct {
+	URL   string   `json:"url,omitempty"`
+	Nodes []string `json:"nodes,omitempty"`
+}
+
+type DelayReport struct {
+	Delays map[string]int `json:"delays"`
+}
+
+type TailnetListResult struct {
+	SystemAvailable bool             `json:"systemAvailable"`
+	ActiveID        string           `json:"activeId,omitempty"`
+	Profiles        []TailnetProfile `json:"profiles"`
+}
+
+type AddEmbeddedTailnetParams struct {
+	Name                   string   `json:"name"`
+	Hostname               string   `json:"hostname,omitempty"`
+	AuthKey                string   `json:"authKey,omitempty"`
+	ControlURL             string   `json:"controlUrl,omitempty"`
+	AcceptRoutes           bool     `json:"acceptRoutes"`
+	ExitNode               string   `json:"exitNode,omitempty"`
+	ExitNodeAllowLanAccess bool     `json:"exitNodeAllowLanAccess,omitempty"`
+	SubnetRoutes           []string `json:"subnetRoutes,omitempty"`
+}
+
+type TailnetIDParams struct {
+	ID string `json:"id"`
+}
+
+type TailnetOptionsParams struct {
+	ID                     string   `json:"id"`
+	AcceptRoutes           *bool    `json:"acceptRoutes,omitempty"`
+	ExitNode               *string  `json:"exitNode,omitempty"`
+	ExitNodeAllowLanAccess *bool    `json:"exitNodeAllowLanAccess,omitempty"`
+	SubnetRoutes           []string `json:"subnetRoutes,omitempty"`
+}
+
+type DiagResult struct {
+	OK           bool   `json:"ok"`
+	RTTMs        int64  `json:"rttMs"`
+	ClientIP     string `json:"clientIp,omitempty"`
+	IPFamily     string `json:"ipFamily,omitempty"`
+	Geo          string `json:"geo,omitempty"`
+	IsExitIP     bool   `json:"isExitIp"`
+	ServerTime   string `json:"serverTimeIso,omitempty"`
+	ErrorMessage string `json:"errorMessage,omitempty"`
+}

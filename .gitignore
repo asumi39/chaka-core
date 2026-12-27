@@ -1,0 +1,22 @@
+# Binaries & build outputs
+bin/
+dist/
+build/
+chaka-daemon
+*.aar
+*.xcframework/
+*.framework/
+
+# Runtime state & secrets
+data/
+*.db
+*.sqlite
+*.sock
+*.log
+.env
+.env.*
+
+# OS & editor
+.DS_Store
+.idea/
+.vscode/

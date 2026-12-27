@@ -1,0 +1,216 @@
+// Package ipc exposes engine.Controller over newline-delimited JSON-RPC v1.
+package ipc
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+
+	"github.com/asumi39/chaka-core/engine"
+	v1 "github.com/asumi39/chaka-core/protocol/v1"
+)
+
+// Server handles JSON-RPC v1 requests over a Unix domain socket.
+type Server struct {
+	ctrl *engine.Controller
+}
+
+func NewServer(ctrl *engine.Controller) *Server {
+	return &Server{ctrl: ctrl}
+}
+
+// Dispatch processes one JSON-RPC v1 request envelope and returns its response.
+func (s *Server) Dispatch(ctx context.Context, raw []byte) v1.Response {
+	var req v1.Request
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return errResp("", "invalid_json", err.Error())
+	}
+	if req.Version != "" && req.Version != v1.Version {
+		return errResp(req.ID, "version_mismatch", fmt.Sprintf("unsupported protocol version %q (want %s)", req.Version, v1.Version))
+	}
+
+	ok := func(res any) v1.Response {
+		return v1.Response{ID: req.ID, Version: v1.Version, Result: res}
+	}
+
+	switch req.Method {
+	case "core.version":
+		return ok(s.ctrl.Version())
+	case "state.get":
+		return ok(s.ctrl.Snapshot())
+	case "account.bind":
+		var p v1.BindAccountParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return errResp(req.ID, "bad_params", err.Error())
+		}
+		snap, err := s.ctrl.BindAccount(ctx, p.Input)
+		if err != nil {
+			return errResp(req.ID, "bind_failed", err.Error())
+		}
+		return ok(snap)
+	case "account.refresh":
+		snap, err := s.ctrl.RefreshAccount(ctx)
+		if err != nil {
+			return errResp(req.ID, "refresh_failed", err.Error())
+		}
+		return ok(snap)
+	case "account.unbind":
+		return ok(s.ctrl.UnbindAccount())
+	case "proxy.connect":
+		snap, err := s.ctrl.Connect()
+		if err != nil {
+			return errResp(req.ID, "connect_failed", err.Error())
+		}
+		return ok(snap)
+	case "proxy.disconnect":
+		return ok(s.ctrl.Disconnect())
+	case "proxy.setMode":
+		var p v1.SetModeParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return errResp(req.ID, "bad_params", err.Error())
+		}
+		snap, err := s.ctrl.SetMode(p)
+		if err != nil {
+			return errResp(req.ID, "mode_failed", err.Error())
+		}
+		return ok(snap)
+	case "proxy.selectNode":
+		var p v1.SelectNodeParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return errResp(req.ID, "bad_params", err.Error())
+		}
+		snap, err := s.ctrl.SelectNode(p)
+		if err != nil {
+			return errResp(req.ID, "select_failed", err.Error())
+		}
+		return ok(snap)
+	case "proxy.testDelays":
+		var p v1.TestDelaysParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return errResp(req.ID, "bad_params", err.Error())
+		}
+		return ok(s.ctrl.TestDelays(p))
+	case "tailnet.list":
+		return ok(s.ctrl.TailnetList())
+	case "tailnet.addEmbedded":
+		var p v1.AddEmbeddedTailnetParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return errResp(req.ID, "bad_params", err.Error())
+		}
+		prof, err := s.ctrl.AddEmbeddedTailnet(p)
+		if err != nil {
+			return errResp(req.ID, "tailnet_add_failed", err.Error())
+		}
+		return ok(prof)
+	case "tailnet.remove":
+		var p v1.TailnetIDParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return errResp(req.ID, "bad_params", err.Error())
+		}
+		list, err := s.ctrl.RemoveTailnet(p.ID)
+		if err != nil {
+			return errResp(req.ID, "tailnet_remove_failed", err.Error())
+		}
+		return ok(list)
+	case "tailnet.switch":
+		var p v1.TailnetIDParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return errResp(req.ID, "bad_params", err.Error())
+		}
+		snap, err := s.ctrl.SwitchTailnet(p.ID)
+		if err != nil {
+			return errResp(req.ID, "tailnet_switch_failed", err.Error())
+		}
+		return ok(snap)
+	case "tailnet.disconnect":
+		snap, err := s.ctrl.DisconnectTailnet()
+		if err != nil {
+			return errResp(req.ID, "tailnet_disconnect_failed", err.Error())
+		}
+		return ok(snap)
+	case "tailnet.setOptions":
+		var p v1.TailnetOptionsParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return errResp(req.ID, "bad_params", err.Error())
+		}
+		prof, err := s.ctrl.SetTailnetOptions(p)
+		if err != nil {
+			return errResp(req.ID, "tailnet_options_failed", err.Error())
+		}
+		return ok(prof)
+	case "diag.run":
+		return ok(s.ctrl.RunDiag(ctx))
+	default:
+		return errResp(req.ID, "method_not_found", fmt.Sprintf("unknown method %q", req.Method))
+	}
+}
+
+// ListenUnix serves JSON-RPC v1 connections on socketPath until ctx is canceled.
+func (s *Server) ListenUnix(ctx context.Context, socketPath string) error {
+	if err := os.MkdirAll(filepath.Dir(socketPath), 0o700); err != nil {
+		return fmt.Errorf("ipc: mkdir socket dir: %w", err)
+	}
+	_ = os.Remove(socketPath)
+	ln, err := net.Listen("unix", socketPath)
+	if err != nil {
+		return fmt.Errorf("ipc: listen unix %s: %w", socketPath, err)
+	}
+	_ = os.Chmod(socketPath, 0o600)
+	defer func() {
+		_ = ln.Close()
+		_ = os.Remove(socketPath)
+	}()
+
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
+				return nil
+			}
+			continue
+		}
+		go s.handleConn(ctx, conn)
+	}
+}
+
+func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
+	defer conn.Close()
+	scanner := bufio.NewScanner(conn)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	enc := json.NewEncoder(conn)
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		resp := s.Dispatch(ctx, line)
+		if err := enc.Encode(resp); err != nil {
+			return
+		}
+	}
+}
+
+func decodeParams(raw json.RawMessage, dst any) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	return json.Unmarshal(raw, dst)
+}
+
+func errResp(id, code, msg string) v1.Response {
+	return v1.Response{
+		ID:      id,
+		Version: v1.Version,
+		Error:   &v1.RPCError{Code: code, Message: msg},
+	}
+}

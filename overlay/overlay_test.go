@@ -1,0 +1,204 @@
+package overlay
+
+import (
+	"slices"
+	"strings"
+	"testing"
+
+	"gopkg.in/yaml.v3"
+)
+
+const sampleBaseYAML = `
+mode: rule
+external-controller: '0.0.0.0:9090'
+dns:
+  enable: true
+  nameserver-policy:
+    "+.ts.net":
+      - "100.100.100.100"
+    "+.asumi.xyz":
+      - "https://223.5.5.5/dns-query"
+tun:
+  enable: false
+  route-exclude-address:
+    - "100.64.0.0/10"
+    - "fd7a:115c:a1e0::/48"
+    - "192.168.0.0/16"
+proxies:
+  - name: "🇺🇸DR-Hysteria2"
+    type: hysteria2
+    server: edge1.asumi.xyz
+    port: 443
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - "🇺🇸DR-Hysteria2"
+      - DIRECT
+rules:
+  - PROCESS-NAME,WeChat,DIRECT
+  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
+  - IP-CIDR6,fd7a:115c:a1e0::/48,DIRECT,no-resolve
+  - RULE-SET,asumi-domain,DIRECT
+  - MATCH,PROXY
+`
+
+type parsedCfg struct {
+	Mode               string `yaml:"mode"`
+	ExternalController string `yaml:"external-controller"`
+	DNS                struct {
+		NameserverPolicy map[string][]string `yaml:"nameserver-policy"`
+	} `yaml:"dns"`
+	TUN struct {
+		Enable              bool     `yaml:"enable"`
+		RouteExcludeAddress []string `yaml:"route-exclude-address"`
+	} `yaml:"tun"`
+	Proxies []map[string]any `yaml:"proxies"`
+	Rules   []string         `yaml:"rules"`
+}
+
+func decode(t *testing.T, b []byte) parsedCfg {
+	t.Helper()
+	var cfg parsedCfg
+	if err := yaml.Unmarshal(b, &cfg); err != nil {
+		t.Fatalf("unmarshal overlay output: %v\n%s", err, string(b))
+	}
+	return cfg
+}
+
+func TestCompileOffAndSystemModesPreserveBypass(t *testing.T) {
+	cases := []struct {
+		name string
+		ts   *EmbeddedTailnet
+	}{
+		{name: "off", ts: nil},
+		{name: "system", ts: &EmbeddedTailnet{ID: "sys1", Name: "Work", Driver: "system"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := Compile([]byte(sampleBaseYAML), Options{
+				Mode:           "rule",
+				EnableTUN:      true,
+				ControllerAddr: "127.0.0.1:19090",
+				ActiveTailnet:  tc.ts,
+			})
+			if err != nil {
+				t.Fatalf("Compile failed: %v", err)
+			}
+			cfg := decode(t, out)
+
+			if !cfg.TUN.Enable {
+				t.Fatalf("expected tun.enable=true")
+			}
+			if cfg.ExternalController != "127.0.0.1:19090" {
+				t.Fatalf("unexpected controller: %s", cfg.ExternalController)
+			}
+			if !slices.Contains(cfg.TUN.RouteExcludeAddress, TailscaleCGNATv4) ||
+				!slices.Contains(cfg.TUN.RouteExcludeAddress, TailscaleCGNATv6) {
+				t.Fatalf("expected tailscale CIDRs kept in route-exclude-address, got %v", cfg.TUN.RouteExcludeAddress)
+			}
+			if got := cfg.DNS.NameserverPolicy[TailscaleDomainPolicyKey]; !slices.Equal(got, []string{TailscaleMagicDNS}) {
+				t.Fatalf("expected +.ts.net -> 100.100.100.100, got %v", got)
+			}
+			if len(cfg.Proxies) != 1 {
+				t.Fatalf("expected no tailscale proxy injected, got %d", len(cfg.Proxies))
+			}
+			if !slices.Contains(cfg.Rules, "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve") {
+				t.Fatalf("expected CGNAT v4 DIRECT rule, got %v", cfg.Rules)
+			}
+			if !slices.Contains(cfg.Rules, "PROCESS-NAME,WeChat,DIRECT") || !slices.Contains(cfg.Rules, "RULE-SET,asumi-domain,DIRECT") {
+				t.Fatalf("non-tailscale rules must stay intact: %v", cfg.Rules)
+			}
+		})
+	}
+}
+
+func TestCompileEmbeddedTailnetRewritesAndRecompilesCleanly(t *testing.T) {
+	ts := &EmbeddedTailnet{
+		ID:                     "home",
+		Name:                   "Home",
+		Driver:                 "embedded",
+		Hostname:               "chaka-mac",
+		ControlURL:             "https://hs.example.com",
+		StateDir:               "/tmp/chaka/tailnets/home",
+		AcceptRoutes:           true,
+		ExitNode:               "100.64.0.9",
+		ExitNodeAllowLanAccess: true,
+		SubnetRoutes:           []string{"10.42.0.0/16", "fd00:42::/64"},
+	}
+
+	first, err := Compile([]byte(sampleBaseYAML), Options{
+		Mode:          "global",
+		EnableTUN:     true,
+		ActiveTailnet: ts,
+	})
+	if err != nil {
+		t.Fatalf("Compile embedded failed: %v", err)
+	}
+	cfg := decode(t, first)
+	wantName := "chaka-ts-home"
+
+	if cfg.Mode != "global" {
+		t.Fatalf("expected mode=global, got %s", cfg.Mode)
+	}
+	if slices.Contains(cfg.TUN.RouteExcludeAddress, TailscaleCGNATv4) ||
+		slices.Contains(cfg.TUN.RouteExcludeAddress, TailscaleCGNATv6) {
+		t.Fatalf("expected tailscale CIDRs removed from route-exclude-address, got %v", cfg.TUN.RouteExcludeAddress)
+	}
+	if !slices.Contains(cfg.TUN.RouteExcludeAddress, "192.168.0.0/16") {
+		t.Fatalf("expected unrelated exclude CIDR preserved, got %v", cfg.TUN.RouteExcludeAddress)
+	}
+	if got := cfg.DNS.NameserverPolicy[TailscaleDomainPolicyKey]; !slices.Equal(got, []string{"ts://" + wantName}) {
+		t.Fatalf("expected +.ts.net -> ts://%s, got %v", wantName, got)
+	}
+	if got := cfg.DNS.NameserverPolicy["+.asumi.xyz"]; !slices.Equal(got, []string{"https://223.5.5.5/dns-query"}) {
+		t.Fatalf("unrelated DNS policy changed: %v", got)
+	}
+
+	if len(cfg.Proxies) != 2 {
+		t.Fatalf("expected 2 proxies (base + embedded ts), got %d", len(cfg.Proxies))
+	}
+	tsProxy := cfg.Proxies[1]
+	if tsProxy["name"] != wantName || tsProxy["type"] != "tailscale" {
+		t.Fatalf("unexpected tailscale proxy: %v", tsProxy)
+	}
+	if tsProxy["control-url"] != "https://hs.example.com" || tsProxy["exit-node"] != "100.64.0.9" {
+		t.Fatalf("missing headscale/exit-node fields: %v", tsProxy)
+	}
+
+	if !slices.Contains(cfg.Rules, "IP-CIDR,100.64.0.0/10,"+wantName+",no-resolve") ||
+		!slices.Contains(cfg.Rules, "IP-CIDR6,fd7a:115c:a1e0::/48,"+wantName+",no-resolve") ||
+		!slices.Contains(cfg.Rules, "DOMAIN-SUFFIX,ts.net,"+wantName) ||
+		!slices.Contains(cfg.Rules, "IP-CIDR,10.42.0.0/16,"+wantName+",no-resolve") ||
+		!slices.Contains(cfg.Rules, "IP-CIDR6,fd00:42::/64,"+wantName+",no-resolve") {
+		t.Fatalf("expected rewritten tailnet rules, got %v", cfg.Rules)
+	}
+
+	matchIdx := slices.Index(cfg.Rules, "MATCH,PROXY")
+	suffixIdx := slices.Index(cfg.Rules, "DOMAIN-SUFFIX,ts.net,"+wantName)
+	if matchIdx < 0 || suffixIdx < 0 || suffixIdx > matchIdx {
+		t.Fatalf("expected ts.net rule before MATCH, got %v", cfg.Rules)
+	}
+
+	// Recompiling back to off must cleanly restore bypass rules and remove injected entries.
+	restored, err := Compile(first, Options{Mode: "rule", EnableTUN: false, ActiveTailnet: nil})
+	if err != nil {
+		t.Fatalf("Compile restore failed: %v", err)
+	}
+	rcfg := decode(t, restored)
+	if len(rcfg.Proxies) != 1 {
+		t.Fatalf("expected stale tailscale proxy removed, got %v", rcfg.Proxies)
+	}
+	if !slices.Contains(rcfg.TUN.RouteExcludeAddress, TailscaleCGNATv4) {
+		t.Fatalf("expected CGNAT v4 restored in route-exclude-address, got %v", rcfg.TUN.RouteExcludeAddress)
+	}
+	for _, r := range rcfg.Rules {
+		if strings.Contains(r, DefaultTailscaleProxyPrefix) {
+			t.Fatalf("stale injected rule remained: %s", r)
+		}
+	}
+	if !slices.Contains(rcfg.Rules, "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve") {
+		t.Fatalf("expected CGNAT v4 DIRECT restored, got %v", rcfg.Rules)
+	}
+}

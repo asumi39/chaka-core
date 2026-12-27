@@ -1,0 +1,336 @@
+// Package overlay compiles a deterministic runtime mihomo YAML config from
+// cdn.asumi.xyz's base asumi.yaml without altering the backend template.
+package overlay
+
+import (
+	"fmt"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+const (
+	DefaultTailscaleProxyPrefix = "chaka-ts-"
+	TailscaleCGNATv4            = "100.64.0.0/10"
+	TailscaleCGNATv6            = "fd7a:115c:a1e0::/48"
+	TailscaleMagicDNS           = "100.100.100.100"
+	TailscaleDomainPolicyKey    = "+.ts.net"
+)
+
+// EmbeddedTailnet describes the single active embedded tsnet profile to inject.
+type EmbeddedTailnet struct {
+	ID                     string
+	Name                   string
+	Driver                 string // "embedded" | "system"
+	Hostname               string
+	AuthKey                string
+	ControlURL             string
+	StateDir               string
+	AcceptRoutes           bool
+	ExitNode               string
+	ExitNodeAllowLanAccess bool
+	SubnetRoutes           []string
+	Ephemeral              bool
+}
+
+// Options controls deterministic overlay compilation.
+type Options struct {
+	Mode           string // "rule" | "global"
+	EnableTUN      bool
+	ControllerAddr string
+	ActiveTailnet  *EmbeddedTailnet
+}
+
+// ProxyName returns the canonical mihomo proxy name for an embedded Tailnet.
+func ProxyName(id string) string {
+	clean := strings.TrimSpace(id)
+	if clean == "" {
+		clean = "default"
+	}
+	return DefaultTailscaleProxyPrefix + clean
+}
+
+// Compile applies Chaka runtime overrides onto a base asumi.yaml document
+// while preserving top-level key order via yaml.Node.
+func Compile(baseYAML []byte, opts Options) ([]byte, error) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(baseYAML, &doc); err != nil {
+		return nil, fmt.Errorf("overlay: parse base yaml: %w", err)
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return nil, fmt.Errorf("overlay: expected YAML mapping document")
+	}
+	root := doc.Content[0]
+
+	if opts.Mode == "rule" || opts.Mode == "global" {
+		setMapScalar(root, "mode", opts.Mode)
+	}
+	if opts.ControllerAddr != "" {
+		setMapScalar(root, "external-controller", opts.ControllerAddr)
+	}
+
+	embeddedActive := opts.ActiveTailnet != nil && opts.ActiveTailnet.Driver == "embedded"
+	tsProxyName := ""
+	if embeddedActive {
+		tsProxyName = ProxyName(opts.ActiveTailnet.ID)
+	}
+
+	// 1. TUN section
+	tunNode := ensureMapMapping(root, "tun")
+	if opts.EnableTUN {
+		setMapScalarTag(tunNode, "enable", "!!bool", "true")
+	} else {
+		setMapScalarTag(tunNode, "enable", "!!bool", "false")
+	}
+	excludeSeq := ensureMapSequence(tunNode, "route-exclude-address")
+	if embeddedActive {
+		removeSeqStrings(excludeSeq, TailscaleCGNATv4, TailscaleCGNATv6)
+	} else {
+		ensureSeqStrings(excludeSeq, TailscaleCGNATv4, TailscaleCGNATv6)
+	}
+
+	// 2. DNS nameserver-policy["+.ts.net"]
+	dnsNode := ensureMapMapping(root, "dns")
+	policyNode := ensureMapMapping(dnsNode, "nameserver-policy")
+	if embeddedActive {
+		setMapSeqStrings(policyNode, TailscaleDomainPolicyKey, []string{"ts://" + tsProxyName})
+	} else {
+		setMapSeqStrings(policyNode, TailscaleDomainPolicyKey, []string{TailscaleMagicDNS})
+	}
+
+	// 3. Proxies: remove any stale chaka-ts-* entry, inject active embedded node if any
+	proxiesSeq := ensureMapSequence(root, "proxies")
+	removeProxyByPrefix(proxiesSeq, DefaultTailscaleProxyPrefix)
+	if embeddedActive {
+		proxiesSeq.Content = append(proxiesSeq.Content, buildTailscaleProxyNode(tsProxyName, opts.ActiveTailnet))
+	}
+
+	// 4. Rules: rewrite Tailscale CIDRs + inject ts.net suffix and custom subnets when embedded
+	rulesSeq := ensureMapSequence(root, "rules")
+	rewriteRules(rulesSeq, embeddedActive, tsProxyName, opts.ActiveTailnet)
+
+	out, err := yaml.Marshal(&doc)
+	if err != nil {
+		return nil, fmt.Errorf("overlay: marshal yaml: %w", err)
+	}
+	return out, nil
+}
+
+func buildTailscaleProxyNode(name string, ts *EmbeddedTailnet) *yaml.Node {
+	m := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	setMapScalar(m, "name", name)
+	setMapScalar(m, "type", "tailscale")
+	if ts.Hostname != "" {
+		setMapScalar(m, "hostname", ts.Hostname)
+	}
+	if ts.AuthKey != "" {
+		setMapScalar(m, "auth-key", ts.AuthKey)
+	}
+	if ts.ControlURL != "" {
+		setMapScalar(m, "control-url", ts.ControlURL)
+	}
+	if ts.StateDir != "" {
+		setMapScalar(m, "state-dir", ts.StateDir)
+	}
+	setMapScalarTag(m, "ephemeral", "!!bool", boolStr(ts.Ephemeral))
+	setMapScalarTag(m, "udp", "!!bool", "true")
+	setMapScalarTag(m, "accept-routes", "!!bool", boolStr(ts.AcceptRoutes))
+	if ts.ExitNode != "" {
+		setMapScalar(m, "exit-node", ts.ExitNode)
+		setMapScalarTag(m, "exit-node-allow-lan-access", "!!bool", boolStr(ts.ExitNodeAllowLanAccess))
+	}
+	return m
+}
+
+func rewriteRules(rulesSeq *yaml.Node, embeddedActive bool, tsProxyName string, ts *EmbeddedTailnet) {
+	kept := make([]*yaml.Node, 0, len(rulesSeq.Content)+4)
+	matchIdx := -1
+
+	for _, item := range rulesSeq.Content {
+		if item.Kind != yaml.ScalarNode {
+			kept = append(kept, item)
+			continue
+		}
+		rule := strings.TrimSpace(item.Value)
+
+		// Drop previously injected Chaka tailscale suffix rules before re-emitting.
+		if strings.HasPrefix(rule, "DOMAIN-SUFFIX,ts.net,"+DefaultTailscaleProxyPrefix) {
+			continue
+		}
+		if strings.HasPrefix(rule, "IP-CIDR,") && strings.Contains(rule, ","+DefaultTailscaleProxyPrefix) {
+			// Normalize base CGNAT rule back or update in place below.
+			if strings.HasPrefix(rule, "IP-CIDR,"+TailscaleCGNATv4+",") {
+				item = scalarNode(cgnatRule("IP-CIDR", TailscaleCGNATv4, embeddedActive, tsProxyName))
+			} else {
+				continue
+			}
+		} else if strings.HasPrefix(rule, "IP-CIDR6,") && strings.Contains(rule, ","+DefaultTailscaleProxyPrefix) {
+			if strings.HasPrefix(rule, "IP-CIDR6,"+TailscaleCGNATv6+",") {
+				item = scalarNode(cgnatRule("IP-CIDR6", TailscaleCGNATv6, embeddedActive, tsProxyName))
+			} else {
+				continue
+			}
+		} else if strings.HasPrefix(rule, "IP-CIDR,"+TailscaleCGNATv4+",") {
+			item = scalarNode(cgnatRule("IP-CIDR", TailscaleCGNATv4, embeddedActive, tsProxyName))
+		} else if strings.HasPrefix(rule, "IP-CIDR6,"+TailscaleCGNATv6+",") {
+			item = scalarNode(cgnatRule("IP-CIDR6", TailscaleCGNATv6, embeddedActive, tsProxyName))
+		}
+
+		if strings.HasPrefix(rule, "MATCH,") && matchIdx == -1 {
+			matchIdx = len(kept)
+		}
+		kept = append(kept, item)
+	}
+
+	if embeddedActive && ts != nil {
+		inject := make([]*yaml.Node, 0, 1+len(ts.SubnetRoutes))
+		inject = append(inject, scalarNode("DOMAIN-SUFFIX,ts.net,"+tsProxyName))
+		for _, cidr := range ts.SubnetRoutes {
+			c := strings.TrimSpace(cidr)
+			if c == "" {
+				continue
+			}
+			kind := "IP-CIDR"
+			if strings.Contains(c, ":") {
+				kind = "IP-CIDR6"
+			}
+			inject = append(inject, scalarNode(fmt.Sprintf("%s,%s,%s,no-resolve", kind, c, tsProxyName)))
+		}
+		// Insert right before MATCH so non-Tailscale rules keep exact priority.
+		if matchIdx >= 0 {
+			out := make([]*yaml.Node, 0, len(kept)+len(inject))
+			out = append(out, kept[:matchIdx]...)
+			out = append(out, inject...)
+			out = append(out, kept[matchIdx:]...)
+			kept = out
+		} else {
+			kept = append(kept, inject...)
+		}
+	}
+
+	rulesSeq.Content = kept
+}
+
+func cgnatRule(kind, cidr string, embeddedActive bool, tsProxyName string) string {
+	target := "DIRECT"
+	if embeddedActive && tsProxyName != "" {
+		target = tsProxyName
+	}
+	return fmt.Sprintf("%s,%s,%s,no-resolve", kind, cidr, target)
+}
+
+func boolStr(v bool) string {
+	if v {
+		return "true"
+	}
+	return "false"
+}
+
+func scalarNode(val string) *yaml.Node {
+	return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: val}
+}
+
+func findMapValue(m *yaml.Node, key string) (*yaml.Node, int) {
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			return m.Content[i+1], i + 1
+		}
+	}
+	return nil, -1
+}
+
+func setMapScalar(m *yaml.Node, key, val string) {
+	setMapScalarTag(m, key, "!!str", val)
+}
+
+func setMapScalarTag(m *yaml.Node, key, tag, val string) {
+	if existing, _ := findMapValue(m, key); existing != nil {
+		existing.Kind = yaml.ScalarNode
+		existing.Tag = tag
+		existing.Value = val
+		existing.Style = 0
+		return
+	}
+	m.Content = append(m.Content,
+		scalarNode(key),
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: tag, Value: val},
+	)
+}
+
+func ensureMapMapping(m *yaml.Node, key string) *yaml.Node {
+	if existing, _ := findMapValue(m, key); existing != nil && existing.Kind == yaml.MappingNode {
+		return existing
+	}
+	sub := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	if _, idx := findMapValue(m, key); idx >= 0 {
+		m.Content[idx] = sub
+		return sub
+	}
+	m.Content = append(m.Content, scalarNode(key), sub)
+	return sub
+}
+
+func ensureMapSequence(m *yaml.Node, key string) *yaml.Node {
+	if existing, _ := findMapValue(m, key); existing != nil && existing.Kind == yaml.SequenceNode {
+		return existing
+	}
+	seq := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+	if _, idx := findMapValue(m, key); idx >= 0 {
+		m.Content[idx] = seq
+		return seq
+	}
+	m.Content = append(m.Content, scalarNode(key), seq)
+	return seq
+}
+
+func setMapSeqStrings(m *yaml.Node, key string, vals []string) {
+	seq := ensureMapSequence(m, key)
+	seq.Content = make([]*yaml.Node, 0, len(vals))
+	for _, v := range vals {
+		seq.Content = append(seq.Content, scalarNode(v))
+	}
+}
+
+func removeSeqStrings(seq *yaml.Node, targets ...string) {
+	drop := make(map[string]struct{}, len(targets))
+	for _, t := range targets {
+		drop[t] = struct{}{}
+	}
+	kept := make([]*yaml.Node, 0, len(seq.Content))
+	for _, item := range seq.Content {
+		if item.Kind == yaml.ScalarNode {
+			if _, ok := drop[strings.TrimSpace(item.Value)]; ok {
+				continue
+			}
+		}
+		kept = append(kept, item)
+	}
+	seq.Content = kept
+}
+
+func ensureSeqStrings(seq *yaml.Node, vals ...string) {
+	have := make(map[string]struct{}, len(seq.Content))
+	for _, item := range seq.Content {
+		if item.Kind == yaml.ScalarNode {
+			have[strings.TrimSpace(item.Value)] = struct{}{}
+		}
+	}
+	for _, v := range vals {
+		if _, ok := have[v]; !ok {
+			seq.Content = append(seq.Content, scalarNode(v))
+		}
+	}
+}
+
+func removeProxyByPrefix(seq *yaml.Node, prefix string) {
+	kept := make([]*yaml.Node, 0, len(seq.Content))
+	for _, item := range seq.Content {
+		if item.Kind == yaml.MappingNode {
+			if n, _ := findMapValue(item, "name"); n != nil && strings.HasPrefix(n.Value, prefix) {
+				continue
+			}
+		}
+		kept = append(kept, item)
+	}
+	seq.Content = kept
+}
