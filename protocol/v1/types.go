@@ -145,6 +145,7 @@ type StateSnapshot struct {
 	TrayState       TrayState        `json:"trayState"`
 	Mode            ProxyMode        `json:"mode"`
 	TunnelMode      TunnelMode       `json:"tunnelMode"`
+	TunPrivileged   bool             `json:"tunPrivileged"`
 	SelectedNode    string           `json:"selectedNode"`
 	Account         AccountInfo      `json:"account"`
 	Groups          []NodeGroup      `json:"groups"`

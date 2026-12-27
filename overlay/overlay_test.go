@@ -51,6 +51,11 @@ type parsedCfg struct {
 	} `yaml:"dns"`
 	TUN struct {
 		Enable              bool     `yaml:"enable"`
+		Stack               string   `yaml:"stack"`
+		AutoRoute           bool     `yaml:"auto-route"`
+		AutoDetectInterface bool     `yaml:"auto-detect-interface"`
+		StrictRoute         bool     `yaml:"strict-route"`
+		DNSHijack           []string `yaml:"dns-hijack"`
 		RouteExcludeAddress []string `yaml:"route-exclude-address"`
 	} `yaml:"tun"`
 	Proxies []map[string]any `yaml:"proxies"`
@@ -90,6 +95,9 @@ func TestCompileOffAndSystemModesPreserveBypass(t *testing.T) {
 
 			if !cfg.TUN.Enable {
 				t.Fatalf("expected tun.enable=true")
+			}
+			if cfg.TUN.Stack != "mixed" || !cfg.TUN.AutoRoute || !cfg.TUN.AutoDetectInterface || len(cfg.TUN.DNSHijack) == 0 {
+				t.Fatalf("expected full TUN routing keys when EnableTUN=true, got %+v", cfg.TUN)
 			}
 			if cfg.ExternalController != "127.0.0.1:19090" {
 				t.Fatalf("unexpected controller: %s", cfg.ExternalController)

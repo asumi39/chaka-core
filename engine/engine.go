@@ -24,6 +24,7 @@ const CoreVersion = "0.1.0"
 // cleanly while M1 wires MetaCubeX/mihomo directly.
 type Kernel interface {
 	Mode() string
+	Privileged() bool
 	Start(cfgYAML []byte) error
 	Reload(cfgYAML []byte) error
 	Stop() error
@@ -43,7 +44,8 @@ func NewStubKernel() *StubKernel {
 	return &StubKernel{selected: map[string]string{}}
 }
 
-func (s *StubKernel) Mode() string { return "stub" }
+func (s *StubKernel) Mode() string     { return "stub" }
+func (s *StubKernel) Privileged() bool { return true }
 
 func (s *StubKernel) Start(cfgYAML []byte) error {
 	s.mu.Lock()
@@ -276,6 +278,7 @@ func (c *Controller) snapshotLocked() v1.StateSnapshot {
 		TrayState:    tray,
 		Mode:         c.mode,
 		TunnelMode:   c.tunnelMode,
+		TunPrivileged: c.kernel.Privileged(),
 		SelectedNode: c.selectedNode,
 		Account: v1.AccountInfo{
 			Bound:              c.account.Token != "",
@@ -446,6 +449,13 @@ func (c *Controller) UnbindAccount() v1.StateSnapshot {
 // Connect compiles the runtime overlay and starts the kernel.
 func (c *Controller) Connect() (v1.StateSnapshot, error) {
 	c.mu.Lock()
+	if c.tunnelMode == v1.TunnelTUN && !c.kernel.Privileged() {
+		err := fmt.Errorf("TUN mode requires the privileged Chaka helper service")
+		c.lastError = err.Error()
+		snap := c.snapshotLocked()
+		c.mu.Unlock()
+		return snap, err
+	}
 	cfg, err := c.compileLocked()
 	if err != nil {
 		c.lastError = err.Error()
@@ -497,6 +507,13 @@ func (c *Controller) SetMode(p v1.SetModeParams) (v1.StateSnapshot, error) {
 		if p.TunnelMode != v1.TunnelSystemProxy && p.TunnelMode != v1.TunnelTUN {
 			c.mu.Unlock()
 			return c.Snapshot(), fmt.Errorf("invalid tunnelMode %q", p.TunnelMode)
+		}
+		if p.TunnelMode == v1.TunnelTUN && !c.kernel.Privileged() {
+			err := fmt.Errorf("TUN mode requires the privileged Chaka helper service")
+			c.lastError = err.Error()
+			snap := c.snapshotLocked()
+			c.mu.Unlock()
+			return snap, err
 		}
 		c.tunnelMode = p.TunnelMode
 	}

@@ -152,13 +152,26 @@ func (s *Server) Dispatch(ctx context.Context, raw []byte) v1.Response {
 
 // ListenUnix serves JSON-RPC v1 connections on socketPath until ctx is canceled.
 func (s *Server) ListenUnix(ctx context.Context, socketPath string) error {
-	if err := os.MkdirAll(filepath.Dir(socketPath), 0o700); err != nil {
+	return s.ListenUnixWithOwner(ctx, socketPath, -1)
+}
+
+// ListenUnixWithOwner serves JSON-RPC v1 connections and optionally chowns the
+// socket to socketUID (used when running as a root LaunchDaemon on macOS).
+func (s *Server) ListenUnixWithOwner(ctx context.Context, socketPath string, socketUID int) error {
+	if err := os.MkdirAll(filepath.Dir(socketPath), 0o755); err != nil {
 		return fmt.Errorf("ipc: mkdir socket dir: %w", err)
 	}
 	_ = os.Remove(socketPath)
 	ln, err := net.Listen("unix", socketPath)
 	if err != nil {
 		return fmt.Errorf("ipc: listen unix %s: %w", socketPath, err)
+	}
+	if socketUID >= 0 {
+		if err := os.Chown(socketPath, socketUID, -1); err != nil {
+			_ = ln.Close()
+			_ = os.Remove(socketPath)
+			return fmt.Errorf("ipc: chown socket %s to uid %d: %w", socketPath, socketUID, err)
+		}
 	}
 	_ = os.Chmod(socketPath, 0o600)
 	defer func() {

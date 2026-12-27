@@ -39,7 +39,8 @@ func NewMihomoKernel(homeDir string) (*MihomoKernel, error) {
 	return &MihomoKernel{homeDir: homeDir}, nil
 }
 
-func (m *MihomoKernel) Mode() string { return "mihomo/" + MihomoVersion }
+func (m *MihomoKernel) Mode() string     { return "mihomo/" + MihomoVersion }
+func (m *MihomoKernel) Privileged() bool { return os.Geteuid() == 0 }
 
 func (m *MihomoKernel) Start(cfgYAML []byte) error {
 	m.mu.Lock()

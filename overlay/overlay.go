@@ -79,6 +79,11 @@ func Compile(baseYAML []byte, opts Options) ([]byte, error) {
 	tunNode := ensureMapMapping(root, "tun")
 	if opts.EnableTUN {
 		setMapScalarTag(tunNode, "enable", "!!bool", "true")
+		setMapScalar(tunNode, "stack", "mixed")
+		setMapScalarTag(tunNode, "auto-route", "!!bool", "true")
+		setMapScalarTag(tunNode, "auto-detect-interface", "!!bool", "true")
+		setMapScalarTag(tunNode, "strict-route", "!!bool", "false")
+		setMapSeqStrings(tunNode, "dns-hijack", []string{"any:53", "tcp://any:53"})
 	} else {
 		setMapScalarTag(tunNode, "enable", "!!bool", "false")
 	}
