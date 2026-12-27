@@ -45,8 +45,14 @@ rules:
 
 type parsedCfg struct {
 	Mode               string `yaml:"mode"`
+	Port               int    `yaml:"port"`
+	SocksPort          int    `yaml:"socks-port"`
+	MixedPort          int    `yaml:"mixed-port"`
+	AllowLAN           *bool  `yaml:"allow-lan"`
 	ExternalController string `yaml:"external-controller"`
 	DNS                struct {
+		Enable           bool                `yaml:"enable"`
+		Listen           string              `yaml:"listen"`
 		NameserverPolicy map[string][]string `yaml:"nameserver-policy"`
 	} `yaml:"dns"`
 	TUN struct {
@@ -208,5 +214,58 @@ func TestCompileEmbeddedTailnetRewritesAndRecompilesCleanly(t *testing.T) {
 	}
 	if !slices.Contains(rcfg.Rules, "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve") {
 		t.Fatalf("expected CGNAT v4 DIRECT restored, got %v", rcfg.Rules)
+	}
+}
+
+func TestCompileDesktopPortAndLoopbackHardening(t *testing.T) {
+	base := `
+port: 7890
+socks-port: 7891
+mixed-port: 7893
+allow-lan: true
+mode: rule
+dns:
+  enable: false
+  listen: 0.0.0.0:1053
+tun:
+  enable: false
+proxies:
+  - name: "🇺🇸DR-Hysteria2"
+    type: hysteria2
+    server: edge1.asumi.xyz
+    port: 443
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - "🇺🇸DR-Hysteria2"
+      - DIRECT
+rules:
+  - MATCH,PROXY
+`
+	out, err := Compile([]byte(base), Options{
+		Mode:      "rule",
+		MixedPort: 7893,
+		EnableTUN: true,
+	})
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	cfg := decode(t, out)
+	if cfg.MixedPort != 7893 {
+		t.Fatalf("expected mixed-port=7893, got %d", cfg.MixedPort)
+	}
+	if cfg.Port != 0 || cfg.SocksPort != 0 {
+		t.Fatalf("expected legacy port and socks-port removed, got port=%d socks=%d", cfg.Port, cfg.SocksPort)
+	}
+	if cfg.AllowLAN == nil || *cfg.AllowLAN {
+		t.Fatalf("expected allow-lan=false, got %v", cfg.AllowLAN)
+	}
+	if !cfg.DNS.Enable || cfg.DNS.Listen != "127.0.0.1:1053" {
+		t.Fatalf("expected dns loopback listen, got %+v", cfg.DNS)
+	}
+	if !slices.Contains(cfg.TUN.RouteExcludeAddress, "127.0.0.0/8") ||
+		!slices.Contains(cfg.TUN.RouteExcludeAddress, "169.254.0.0/16") {
+		t.Fatalf("expected local safety excludes, got %v", cfg.TUN.RouteExcludeAddress)
 	}
 }

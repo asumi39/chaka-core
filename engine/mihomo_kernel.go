@@ -11,10 +11,12 @@ import (
 
 	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/adapter/outboundgroup"
+	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/hub"
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/tunnel"
+	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
 // MihomoVersion identifies the pinned embedded MetaCubeX/mihomo core.
@@ -42,9 +44,28 @@ func NewMihomoKernel(homeDir string) (*MihomoKernel, error) {
 func (m *MihomoKernel) Mode() string     { return "mihomo/" + MihomoVersion }
 func (m *MihomoKernel) Privileged() bool { return os.Geteuid() == 0 }
 
-func (m *MihomoKernel) Start(cfgYAML []byte) error {
+// Validate parses and validates cfgYAML without modifying the running kernel.
+func (m *MihomoKernel) Validate(cfgYAML []byte) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("mihomo: panic during config validation: %v", r)
+		}
+	}()
+	_, err = executor.ParseWithBytes(cfgYAML)
+	if err != nil {
+		return fmt.Errorf("mihomo: invalid config: %w", err)
+	}
+	return nil
+}
+
+func (m *MihomoKernel) Start(cfgYAML []byte) (err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("mihomo: panic during start: %v", r)
+		}
+	}()
 	cfg, err := executor.ParseWithBytes(cfgYAML)
 	if err != nil {
 		return fmt.Errorf("mihomo: parse config: %w", err)
@@ -54,12 +75,17 @@ func (m *MihomoKernel) Start(cfgYAML []byte) error {
 	return nil
 }
 
-func (m *MihomoKernel) Reload(cfgYAML []byte) error {
+func (m *MihomoKernel) Reload(cfgYAML []byte) (err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !m.running {
 		return nil
 	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("mihomo: panic during reload: %v", r)
+		}
+	}()
 	cfg, err := executor.ParseWithBytes(cfgYAML)
 	if err != nil {
 		return fmt.Errorf("mihomo: parse reload config: %w", err)
@@ -68,15 +94,71 @@ func (m *MihomoKernel) Reload(cfgYAML []byte) error {
 	return nil
 }
 
-func (m *MihomoKernel) Stop() error {
+func (m *MihomoKernel) Stop() (err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !m.running {
 		return nil
 	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("mihomo: panic during stop: %v", r)
+		}
+	}()
+	_ = m.closeAllLocked()
 	executor.Shutdown()
 	m.running = false
 	return nil
+}
+
+// SetModeFast switches tunnel mode in-place and closes active connections,
+// avoiding a full TUN/tsnet teardown on Smart <-> Global toggles.
+func (m *MihomoKernel) SetModeFast(mode string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.running {
+		return nil
+	}
+	switch mode {
+	case "rule":
+		tunnel.SetMode(tunnel.Rule)
+	case "global":
+		tunnel.SetMode(tunnel.Global)
+	default:
+		return fmt.Errorf("mihomo: unsupported mode %q", mode)
+	}
+	_ = m.closeAllLocked()
+	return nil
+}
+
+// CloseAllConnections terminates all tracked active proxy connections.
+func (m *MihomoKernel) CloseAllConnections() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.closeAllLocked()
+}
+
+func (m *MihomoKernel) closeAllLocked() int {
+	mgr := statistic.DefaultManager
+	if mgr == nil {
+		return 0
+	}
+	var toClose []statistic.Tracker
+	mgr.Range(func(c statistic.Tracker) bool {
+		toClose = append(toClose, c)
+		return true
+	})
+	for _, c := range toClose {
+		_ = c.Close()
+	}
+	return len(toClose)
+}
+
+// FlushDNS clears mihomo's DNS cache and Fake-IP mapping table.
+func (m *MihomoKernel) FlushDNS() {
+	defer func() { _ = recover() }()
+	resolver.ClearCache()
+	_ = resolver.FlushFakeIP()
 }
 
 func (m *MihomoKernel) SelectProxy(group, name string) error {
@@ -106,7 +188,7 @@ func (m *MihomoKernel) Delay(name, url string) (int, error) {
 	if !ok {
 		return 0, fmt.Errorf("mihomo: proxy %q has unexpected type %T", name, raw)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	delay, err := p.URLTest(ctx, url, nil)
 	if err != nil {

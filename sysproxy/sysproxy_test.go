@@ -9,7 +9,10 @@ import (
 )
 
 type fakeRunner struct {
-	calls []string
+	calls    []string
+	proxyOn  bool
+	server   string
+	port     string
 }
 
 func (f *fakeRunner) Run(name string, args ...string) ([]byte, error) {
@@ -23,6 +26,20 @@ func (f *fakeRunner) Run(name string, args ...string) ([]byte, error) {
 			return []byte("DHCP Configuration\nIP address: 192.168.1.42\n"), nil
 		}
 		return []byte("DHCP Configuration\nIP address: none\n"), nil
+	}
+	if len(args) == 2 && (args[0] == "-getwebproxy" || args[0] == "-getsecurewebproxy" || args[0] == "-getsocksfirewallproxy") {
+		if f.proxyOn && args[1] == "Wi-Fi" {
+			srv := f.server
+			if srv == "" {
+				srv = "127.0.0.1"
+			}
+			pt := f.port
+			if pt == "" {
+				pt = "7893"
+			}
+			return []byte("Enabled: Yes\nServer: " + srv + "\nPort: " + pt + "\n"), nil
+		}
+		return []byte("Enabled: No\nServer: \nPort: 0\n"), nil
 	}
 	return nil, nil
 }
@@ -46,6 +63,10 @@ func TestDarwinManagerEnableDisable(t *testing.T) {
 			t.Fatalf("missing call %q in %v", want, fr.calls)
 		}
 	}
+	if !slices.Equal(mgr.TouchedServices(), []string{"Wi-Fi"}) {
+		t.Fatalf("expected TouchedServices=[Wi-Fi], got %v", mgr.TouchedServices())
+	}
+
 	for _, c := range fr.calls {
 		if strings.Contains(c, "Bluetooth PAN") || strings.Contains(c, "USB 10/100/1000 LAN") && strings.Contains(c, "setwebproxy") {
 			t.Fatalf("should not configure inactive/disabled service: %s", c)
@@ -77,5 +98,37 @@ func TestDarwinManagerEnableDisable(t *testing.T) {
 	}
 	if len(fr.calls) != before {
 		t.Fatalf("expected idempotent second disable to run no commands")
+	}
+}
+
+func TestDarwinManagerCrashCleanupAndProxyGuard(t *testing.T) {
+	fr := &fakeRunner{proxyOn: true, server: "127.0.0.1", port: "7893"}
+	mgr := NewDarwinManager(fr)
+
+	// Crash cleanup clears both persisted services and active localhost services.
+	if err := mgr.DisableServices([]string{"Ethernet"}); err != nil {
+		t.Fatalf("DisableServices failed: %v", err)
+	}
+	if !slices.Contains(fr.calls, "networksetup -setwebproxystate Ethernet off") ||
+		!slices.Contains(fr.calls, "networksetup -setwebproxystate Wi-Fi off") {
+		t.Fatalf("expected both Ethernet and Wi-Fi cleaned up, got %v", fr.calls)
+	}
+
+	// Proxy Guard does not re-apply when already matching.
+	fr.calls = nil
+	reapplied, err := mgr.EnsureApplied("127.0.0.1", 7893, DefaultBypassDomains(false))
+	if err != nil || reapplied {
+		t.Fatalf("expected no reapply when matching, got reapplied=%v err=%v", reapplied, err)
+	}
+
+	// Proxy Guard re-applies when macOS drifted/cleared proxy after SSID change.
+	fr.proxyOn = false
+	fr.calls = nil
+	reapplied, err = mgr.EnsureApplied("127.0.0.1", 7893, DefaultBypassDomains(false))
+	if err != nil || !reapplied {
+		t.Fatalf("expected reapply after drift, got reapplied=%v err=%v", reapplied, err)
+	}
+	if !slices.Contains(fr.calls, "networksetup -setwebproxy Wi-Fi 127.0.0.1 7893") {
+		t.Fatalf("expected proxy re-enabled on Wi-Fi, got %v", fr.calls)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sync"
@@ -18,26 +19,36 @@ import (
 	"github.com/asumi39/chaka-core/tailscale"
 )
 
-const CoreVersion = "0.1.0"
+const CoreVersion = "0.2.0"
 
-// Kernel abstracts the embedded mihomo core (v1.19.36+) so M0 runs and tests
-// cleanly while M1 wires MetaCubeX/mihomo directly.
+// Kernel abstracts the embedded mihomo core (v1.19.36+).
 type Kernel interface {
 	Mode() string
 	Privileged() bool
+	Validate(cfgYAML []byte) error
 	Start(cfgYAML []byte) error
 	Reload(cfgYAML []byte) error
 	Stop() error
+	SetModeFast(mode string) error
 	SelectProxy(group, name string) error
+	CloseAllConnections() int
+	FlushDNS()
 	Delay(name, url string) (int, error)
 }
 
-// StubKernel is an in-memory Kernel implementation for M0 scaffolding and tests.
+// StubKernel is an in-memory Kernel implementation for scaffolding and tests.
 type StubKernel struct {
-	mu       sync.Mutex
-	running  bool
-	lastYAML []byte
-	selected map[string]string
+	mu            sync.Mutex
+	running       bool
+	lastYAML      []byte
+	selected      map[string]string
+	lastMode      string
+	validateErr   error
+	reloadErr     error
+	closedCount   int
+	flushedCount  int
+	startCount    int
+	reloadCount   int
 }
 
 func NewStubKernel() *StubKernel {
@@ -47,10 +58,23 @@ func NewStubKernel() *StubKernel {
 func (s *StubKernel) Mode() string     { return "stub" }
 func (s *StubKernel) Privileged() bool { return true }
 
+func (s *StubKernel) Validate(cfgYAML []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.validateErr != nil {
+		return s.validateErr
+	}
+	if len(cfgYAML) == 0 {
+		return fmt.Errorf("empty config")
+	}
+	return nil
+}
+
 func (s *StubKernel) Start(cfgYAML []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.running = true
+	s.startCount++
 	s.lastYAML = append([]byte(nil), cfgYAML...)
 	return nil
 }
@@ -61,6 +85,10 @@ func (s *StubKernel) Reload(cfgYAML []byte) error {
 	if !s.running {
 		return nil
 	}
+	if s.reloadErr != nil {
+		return s.reloadErr
+	}
+	s.reloadCount++
 	s.lastYAML = append([]byte(nil), cfgYAML...)
 	return nil
 }
@@ -72,11 +100,32 @@ func (s *StubKernel) Stop() error {
 	return nil
 }
 
+func (s *StubKernel) SetModeFast(mode string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastMode = mode
+	s.closedCount++
+	return nil
+}
+
 func (s *StubKernel) SelectProxy(group, name string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.selected[group] = name
 	return nil
+}
+
+func (s *StubKernel) CloseAllConnections() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closedCount++
+	return 0
+}
+
+func (s *StubKernel) FlushDNS() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.flushedCount++
 }
 
 func (s *StubKernel) Delay(name, url string) (int, error) {
@@ -137,7 +186,8 @@ type Options struct {
 	ControllerAddr string
 }
 
-// NewController initializes storage, Tailscale manager, and kernel adapter.
+// NewController initializes atomic storage, performs crash recovery cleanup for
+// dirty OS system proxies, and wires the Tailscale manager and kernel adapter.
 func NewController(opts Options) (*Controller, error) {
 	if opts.DataDir != "" {
 		if err := os.MkdirAll(opts.DataDir, 0o700); err != nil {
@@ -175,13 +225,10 @@ func NewController(opts Options) (*Controller, error) {
 	return c, nil
 }
 
-func (c *Controller) accountPath() string {
-	return filepath.Join(c.dataDir, "account.json")
-}
-
-func (c *Controller) baseYAMLPath() string {
-	return filepath.Join(c.dataDir, "base.yaml")
-}
+func (c *Controller) accountPath() string      { return filepath.Join(c.dataDir, "account.json") }
+func (c *Controller) baseYAMLPath() string     { return filepath.Join(c.dataDir, "base.yaml") }
+func (c *Controller) baseYAMLBackupPath() string { return filepath.Join(c.dataDir, "base.yaml.bak") }
+func (c *Controller) runtimeStatePath() string { return filepath.Join(c.dataDir, "runtime_state.json") }
 
 func (c *Controller) loadPersisted() {
 	if c.dataDir == "" {
@@ -193,29 +240,208 @@ func (c *Controller) loadPersisted() {
 			c.groups = c.account.Groups
 		}
 	}
-	if raw, err := os.ReadFile(c.baseYAMLPath()); err == nil && len(raw) > 0 {
-		c.baseYAML = raw
-		if len(c.groups) == 0 {
-			if groups, err := sub.GroupNodes(raw); err == nil {
-				c.groups = groups
+
+	// Restore runtime preferences & clean up dirty system proxies left by a previous crash.
+	var rt persistedRuntimeState
+	if raw, err := os.ReadFile(c.runtimeStatePath()); err == nil {
+		if json.Unmarshal(raw, &rt) == nil {
+			if rt.Mode == string(v1.ModeRule) || rt.Mode == string(v1.ModeGlobal) {
+				c.mode = v1.ProxyMode(rt.Mode)
+			}
+			if rt.TunnelMode == string(v1.TunnelSystemProxy) || rt.TunnelMode == string(v1.TunnelTUN) {
+				c.tunnelMode = v1.TunnelMode(rt.TunnelMode)
+			}
+			if rt.SelectedNode != "" {
+				c.selectedNode = rt.SelectedNode
+			}
+			if len(rt.SysProxyServices) > 0 {
+				if err := c.sysProxy.DisableServices(rt.SysProxyServices); err != nil {
+					log.Printf("engine: crash cleanup of system proxy failed: %v", err)
+				}
+				rt.SysProxyServices = nil
+				if data, err := json.MarshalIndent(rt, "", "  "); err == nil {
+					_ = writeFileAtomic(c.runtimeStatePath(), data, 0o600)
+				}
 			}
 		}
-		if c.selectedNode == "" && len(c.groups) > 0 && len(c.groups[0].Nodes) > 0 {
-			c.selectedNode = c.groups[0].Nodes[0].Name
+	}
+
+	// Load base.yaml with automatic fallback to base.yaml.bak if corrupt, invalid, or missing.
+	loadedYAML := false
+	if raw, err := os.ReadFile(c.baseYAMLPath()); err == nil && len(raw) > 0 {
+		if compiled, err := overlay.Compile(raw, overlay.Options{Mode: string(c.mode), MixedPort: c.mixedPort}); err == nil {
+			if groups, gerr := sub.GroupNodes(raw); gerr == nil && len(groups) > 0 && c.kernel.Validate(compiled) == nil {
+				c.baseYAML = raw
+				loadedYAML = true
+			}
 		}
 	}
+	if !loadedYAML {
+		if raw, err := os.ReadFile(c.baseYAMLBackupPath()); err == nil && len(raw) > 0 {
+			c.baseYAML = raw
+			loadedYAML = true
+			log.Printf("engine: restored base.yaml from backup")
+		}
+	}
+	if loadedYAML && len(c.groups) == 0 {
+		if groups, err := sub.GroupNodes(c.baseYAML); err == nil {
+			c.groups = groups
+		}
+	}
+	c.normalizeSelectedNodeLocked()
 }
 
-func (c *Controller) savePersistedLocked() {
+func (c *Controller) saveAccountLocked() {
 	if c.dataDir == "" {
 		return
 	}
 	if raw, err := json.MarshalIndent(c.account, "", "  "); err == nil {
-		_ = os.WriteFile(c.accountPath(), raw, 0o600)
+		if err := writeFileAtomic(c.accountPath(), raw, 0o600); err != nil {
+			log.Printf("engine: save account.json failed: %v", err)
+		}
 	}
-	if len(c.baseYAML) > 0 {
-		_ = os.WriteFile(c.baseYAMLPath(), c.baseYAML, 0o600)
+}
+
+func (c *Controller) saveBaseYAMLLocked(prev []byte) {
+	if c.dataDir == "" || len(c.baseYAML) == 0 {
+		return
 	}
+	if len(prev) > 0 {
+		_ = writeFileAtomic(c.baseYAMLBackupPath(), prev, 0o600)
+	}
+	if err := writeFileAtomic(c.baseYAMLPath(), c.baseYAML, 0o600); err != nil {
+		log.Printf("engine: save base.yaml failed: %v", err)
+	}
+}
+
+func (c *Controller) saveRuntimeStateLocked() {
+	if c.dataDir == "" {
+		return
+	}
+	var dirtyServices []string
+	if c.connected && c.tunnelMode == v1.TunnelSystemProxy {
+		dirtyServices = c.sysProxy.TouchedServices()
+	}
+	rt := persistedRuntimeState{
+		Mode:             string(c.mode),
+		TunnelMode:       string(c.tunnelMode),
+		SelectedNode:     c.selectedNode,
+		WasConnected:     c.connected,
+		SysProxyServices: dirtyServices,
+	}
+	if raw, err := json.MarshalIndent(rt, "", "  "); err == nil {
+		if err := writeFileAtomic(c.runtimeStatePath(), raw, 0o600); err != nil {
+			log.Printf("engine: save runtime_state.json failed: %v", err)
+		}
+	}
+}
+
+func (c *Controller) nodeExistsLocked(name string) bool {
+	if name == "" {
+		return false
+	}
+	for _, g := range c.groups {
+		for _, n := range g.Nodes {
+			if n.Name == name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (c *Controller) normalizeSelectedNodeLocked() {
+	if len(c.groups) == 0 {
+		return
+	}
+	if c.nodeExistsLocked(c.selectedNode) {
+		return
+	}
+	for _, g := range c.groups {
+		if len(g.Nodes) > 0 {
+			c.selectedNode = g.Nodes[0].Name
+			return
+		}
+	}
+}
+
+func (c *Controller) reapplySelectedNodeLocked() {
+	c.normalizeSelectedNodeLocked()
+	if c.selectedNode == "" {
+		return
+	}
+	if err := c.kernel.SelectProxy(v1.DefaultProxyGroup, c.selectedNode); err != nil {
+		log.Printf("engine: reapply selected node %q failed: %v", c.selectedNode, err)
+	}
+}
+
+// StartBackground launches Proxy Guard (10s) and subscription auto-refresh (15m)
+// loops until ctx is canceled.
+func (c *Controller) StartBackground(ctx context.Context) {
+	// Proxy Guard: detects Wi-Fi/SSID changes that clear macOS system proxy settings.
+	go func() {
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				c.mu.Lock()
+				shouldGuard := c.connected && c.tunnelMode == v1.TunnelSystemProxy
+				port := c.mixedPort
+				ov := c.tsMgr.ActiveOverlay()
+				isSystemTS := ov != nil && ov.Driver == string(v1.DriverSystem)
+				c.mu.Unlock()
+				if !shouldGuard {
+					continue
+				}
+				reapplied, err := c.sysProxy.EnsureApplied("127.0.0.1", port, sysproxy.DefaultBypassDomains(isSystemTS))
+				if err != nil {
+					log.Printf("proxy-guard: check failed: %v", err)
+				} else if reapplied {
+					log.Printf("proxy-guard: re-applied system proxy after OS network drift")
+					c.mu.Lock()
+					c.saveRuntimeStateLocked()
+					c.mu.Unlock()
+				}
+			}
+		}
+	}()
+
+	// Auto-refresh bound subscription metadata/config according to server update interval.
+	go func() {
+		ticker := time.NewTicker(15 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				c.mu.Lock()
+				bound := c.account.Token != ""
+				interval := c.account.UpdateIntervalSecs
+				lastRefresh := c.account.LastRefreshUnix
+				c.mu.Unlock()
+				if !bound {
+					continue
+				}
+				if interval <= 0 {
+					interval = 24 * 3600
+				} else if interval < 3600 {
+					interval = 3600
+				}
+				if time.Now().Unix()-lastRefresh < int64(interval) {
+					continue
+				}
+				rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				if _, err := c.RefreshAccount(rctx); err != nil {
+					log.Printf("auto-refresh: failed: %v", err)
+				}
+				cancel()
+			}
+		}
+	}()
 }
 
 // Subscribe registers a callback invoked after state mutations.
@@ -274,12 +500,12 @@ func (c *Controller) snapshotLocked() v1.StateSnapshot {
 		daily = []v1.DailyTrafficPoint{}
 	}
 	return v1.StateSnapshot{
-		Connected:    c.connected,
-		TrayState:    tray,
-		Mode:         c.mode,
-		TunnelMode:   c.tunnelMode,
+		Connected:     c.connected,
+		TrayState:     tray,
+		Mode:          c.mode,
+		TunnelMode:    c.tunnelMode,
 		TunPrivileged: c.kernel.Privileged(),
-		SelectedNode: c.selectedNode,
+		SelectedNode:  c.selectedNode,
 		Account: v1.AccountInfo{
 			Bound:              c.account.Token != "",
 			Code:               c.account.Code,
@@ -301,20 +527,25 @@ func (c *Controller) snapshotLocked() v1.StateSnapshot {
 	}
 }
 
-func (c *Controller) compileLocked() ([]byte, error) {
-	if len(c.baseYAML) == 0 {
+func (c *Controller) compileWithLocked(baseYAML []byte, mode v1.ProxyMode, tunnelMode v1.TunnelMode) ([]byte, error) {
+	if len(baseYAML) == 0 {
 		return nil, fmt.Errorf("no subscription config cached; bind an account first")
 	}
-	return overlay.Compile(c.baseYAML, overlay.Options{
-		Mode:           string(c.mode),
-		EnableTUN:      c.tunnelMode == v1.TunnelTUN,
+	return overlay.Compile(baseYAML, overlay.Options{
+		Mode:           string(mode),
+		MixedPort:      c.mixedPort,
+		EnableTUN:      tunnelMode == v1.TunnelTUN,
 		ControllerAddr: c.controllerAddr,
 		ActiveTailnet:  c.tsMgr.ActiveOverlay(),
 	})
 }
 
+func (c *Controller) compileLocked() ([]byte, error) {
+	return c.compileWithLocked(c.baseYAML, c.mode, c.tunnelMode)
+}
+
 // BindAccount signs in natively via /chaka/bootstrap + /chaka/config (ETag/304),
-// falling back cleanly to /asumi.yaml on older panels.
+// validating the candidate config before swapping live state (with automatic rollback).
 func (c *Controller) BindAccount(ctx context.Context, input string) (v1.StateSnapshot, error) {
 	parsed, err := sub.ParseSubURL(input)
 	if err != nil {
@@ -381,28 +612,58 @@ func (c *Controller) BindAccount(ctx context.Context, input string) (v1.StateSna
 	}
 
 	c.mu.Lock()
+	var compiledCandidate []byte
+	if yamlChanged {
+		compiledCandidate, err = c.compileWithLocked(nextYAML, c.mode, c.tunnelMode)
+		if err != nil {
+			c.mu.Unlock()
+			return c.Snapshot(), err
+		}
+		if err := c.kernel.Validate(compiledCandidate); err != nil {
+			c.mu.Unlock()
+			return c.Snapshot(), fmt.Errorf("downloaded config failed validation: %w", err)
+		}
+	}
+
+	prevYAML := c.baseYAML
+	prevAccount := c.account
+	prevGroups := c.groups
+	prevSelected := c.selectedNode
+
 	c.account = nextAccount
 	if yamlChanged {
 		c.baseYAML = nextYAML
 	}
 	c.groups = nextGroups
-	c.lastError = ""
-	if c.selectedNode == "" && len(nextGroups) > 0 && len(nextGroups[0].Nodes) > 0 {
-		c.selectedNode = nextGroups[0].Nodes[0].Name
-	}
-	c.savePersistedLocked()
+	c.normalizeSelectedNodeLocked()
+
 	var reloadErr error
 	if c.connected && yamlChanged {
-		if cfg, err := c.compileLocked(); err == nil {
-			reloadErr = c.kernel.Reload(cfg)
-		} else {
-			reloadErr = err
+		if reloadErr = c.kernel.Reload(compiledCandidate); reloadErr != nil {
+			// Roll back cleanly to last known good config & metadata.
+			c.baseYAML = prevYAML
+			c.account = prevAccount
+			c.groups = prevGroups
+			c.selectedNode = prevSelected
+			c.lastError = reloadErr.Error()
+			snap := c.snapshotLocked()
+			c.mu.Unlock()
+			c.notify(snap)
+			return snap, reloadErr
 		}
+		c.reapplySelectedNodeLocked()
 	}
+
+	c.lastError = ""
+	c.saveAccountLocked()
+	if yamlChanged {
+		c.saveBaseYAMLLocked(prevYAML)
+	}
+	c.saveRuntimeStateLocked()
 	snap := c.snapshotLocked()
 	c.mu.Unlock()
 	c.notify(snap)
-	return snap, reloadErr
+	return snap, nil
 }
 
 // RefreshAccount re-fetches the currently bound subscription.
@@ -425,7 +686,7 @@ func (c *Controller) syncSysProxyLocked() error {
 	return c.sysProxy.Disable()
 }
 
-// UnbindAccount clears credentials and disconnects the proxy.
+// UnbindAccount clears credentials and disconnects the proxy cleanly.
 func (c *Controller) UnbindAccount() v1.StateSnapshot {
 	c.mu.Lock()
 	_ = c.kernel.Stop()
@@ -439,14 +700,16 @@ func (c *Controller) UnbindAccount() v1.StateSnapshot {
 	if c.dataDir != "" {
 		_ = os.Remove(c.accountPath())
 		_ = os.Remove(c.baseYAMLPath())
+		_ = os.Remove(c.baseYAMLBackupPath())
 	}
+	c.saveRuntimeStateLocked()
 	snap := c.snapshotLocked()
 	c.mu.Unlock()
 	c.notify(snap)
 	return snap
 }
 
-// Connect compiles the runtime overlay and starts the kernel.
+// Connect compiles, validates, and starts the kernel, preserving selectedNode.
 func (c *Controller) Connect() (v1.StateSnapshot, error) {
 	c.mu.Lock()
 	if c.tunnelMode == v1.TunnelTUN && !c.kernel.Privileged() {
@@ -463,6 +726,12 @@ func (c *Controller) Connect() (v1.StateSnapshot, error) {
 		c.mu.Unlock()
 		return snap, err
 	}
+	if err := c.kernel.Validate(cfg); err != nil {
+		c.lastError = err.Error()
+		snap := c.snapshotLocked()
+		c.mu.Unlock()
+		return snap, err
+	}
 	if err := c.kernel.Start(cfg); err != nil {
 		c.lastError = err.Error()
 		snap := c.snapshotLocked()
@@ -470,38 +739,47 @@ func (c *Controller) Connect() (v1.StateSnapshot, error) {
 		return snap, err
 	}
 	c.connected = true
+	c.reapplySelectedNodeLocked()
 	if spErr := c.syncSysProxyLocked(); spErr != nil {
 		c.lastError = spErr.Error()
 	} else {
 		c.lastError = ""
 	}
+	c.saveRuntimeStateLocked()
 	snap := c.snapshotLocked()
 	c.mu.Unlock()
 	c.notify(snap)
 	return snap, nil
 }
 
-// Disconnect stops the kernel cleanly.
+// Disconnect stops the kernel cleanly and restores OS system proxy state.
 func (c *Controller) Disconnect() v1.StateSnapshot {
 	c.mu.Lock()
 	_ = c.kernel.Stop()
 	c.connected = false
 	_ = c.syncSysProxyLocked()
+	c.saveRuntimeStateLocked()
 	snap := c.snapshotLocked()
 	c.mu.Unlock()
 	c.notify(snap)
 	return snap
 }
 
-// SetMode updates proxy routing mode and/or tunnel capture mode and reloads if connected.
+// SetMode updates proxy routing mode (fast in-place swap) and/or tunnel capture mode
+// (two-phase validated reload with rollback).
 func (c *Controller) SetMode(p v1.SetModeParams) (v1.StateSnapshot, error) {
 	c.mu.Lock()
+	prevMode := c.mode
+	prevTunnel := c.tunnelMode
+	nextMode := prevMode
+	nextTunnel := prevTunnel
+
 	if p.Mode != "" {
 		if p.Mode != v1.ModeRule && p.Mode != v1.ModeGlobal {
 			c.mu.Unlock()
 			return c.Snapshot(), fmt.Errorf("invalid mode %q", p.Mode)
 		}
-		c.mode = p.Mode
+		nextMode = p.Mode
 	}
 	if p.TunnelMode != "" {
 		if p.TunnelMode != v1.TunnelSystemProxy && p.TunnelMode != v1.TunnelTUN {
@@ -515,44 +793,82 @@ func (c *Controller) SetMode(p v1.SetModeParams) (v1.StateSnapshot, error) {
 			c.mu.Unlock()
 			return snap, err
 		}
-		c.tunnelMode = p.TunnelMode
+		nextTunnel = p.TunnelMode
 	}
+
+	modeOnly := (nextTunnel == prevTunnel) && (nextMode != prevMode)
 	var err error
-	if c.connected {
+	if c.connected && modeOnly {
+		if err = c.kernel.SetModeFast(string(nextMode)); err == nil {
+			c.mode = nextMode
+		}
+	} else if c.connected && (nextTunnel != prevTunnel || nextMode != prevMode) {
 		var cfg []byte
-		if cfg, err = c.compileLocked(); err == nil {
-			err = c.kernel.Reload(cfg)
+		if cfg, err = c.compileWithLocked(c.baseYAML, nextMode, nextTunnel); err == nil {
+			if err = c.kernel.Validate(cfg); err == nil {
+				if err = c.kernel.Reload(cfg); err == nil {
+					c.mode = nextMode
+					c.tunnelMode = nextTunnel
+					c.reapplySelectedNodeLocked()
+					if spErr := c.syncSysProxyLocked(); spErr != nil {
+						err = spErr
+					}
+				}
+			}
 		}
-		if spErr := c.syncSysProxyLocked(); spErr != nil && err == nil {
-			err = spErr
-		}
+	} else {
+		c.mode = nextMode
+		c.tunnelMode = nextTunnel
 	}
+
+	if err != nil {
+		c.lastError = err.Error()
+	} else {
+		c.lastError = ""
+	}
+	c.saveRuntimeStateLocked()
 	snap := c.snapshotLocked()
 	c.mu.Unlock()
 	c.notify(snap)
 	return snap, err
 }
 
-// SelectNode picks the active node inside a proxy group.
+// SelectNode picks the active node (works both connected and disconnected) and
+// closes stale connections when connected so traffic switches immediately.
 func (c *Controller) SelectNode(p v1.SelectNodeParams) (v1.StateSnapshot, error) {
 	group := p.Group
 	if group == "" {
 		group = v1.DefaultProxyGroup
 	}
 	c.mu.Lock()
-	if err := c.kernel.SelectProxy(group, p.Node); err != nil {
+	if len(c.groups) > 0 && !c.nodeExistsLocked(p.Node) {
 		c.mu.Unlock()
-		return c.Snapshot(), err
+		return c.Snapshot(), fmt.Errorf("node %q not found", p.Node)
+	}
+	if c.connected {
+		if err := c.kernel.SelectProxy(group, p.Node); err != nil {
+			c.mu.Unlock()
+			return c.Snapshot(), err
+		}
+		_ = c.kernel.CloseAllConnections()
 	}
 	c.selectedNode = p.Node
+	c.saveRuntimeStateLocked()
 	snap := c.snapshotLocked()
 	c.mu.Unlock()
 	c.notify(snap)
 	return snap, nil
 }
 
-// TestDelays probes latency for requested nodes (or all known nodes if empty).
+// TestDelays probes latency for requested nodes (or all known nodes) concurrently.
 func (c *Controller) TestDelays(p v1.TestDelaysParams) v1.DelayReport {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	return c.TestDelaysContext(ctx, p)
+}
+
+// TestDelaysContext probes latency with a bounded worker pool honoring ctx.
+func (c *Controller) TestDelaysContext(ctx context.Context, p v1.TestDelaysParams) v1.DelayReport {
 	url := p.URL
 	if url == "" {
 		url = "https://www.gstatic.com/generate_204"
@@ -569,15 +885,82 @@ func (c *Controller) TestDelays(p v1.TestDelaysParams) v1.DelayReport {
 	c.mu.Unlock()
 
 	delays := make(map[string]int, len(nodes))
+	if len(nodes) == 0 {
+		return v1.DelayReport{Delays: delays}
+	}
+
+	const maxWorkers = 6
+	workers := maxWorkers
+	if len(nodes) < workers {
+		workers = len(nodes)
+	}
+	jobs := make(chan string, len(nodes))
 	for _, name := range nodes {
-		d, err := c.kernel.Delay(name, url)
-		if err != nil {
-			delays[name] = -1
-		} else {
-			delays[name] = d
+		jobs <- name
+	}
+	close(jobs)
+
+	var resMu sync.Mutex
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			for name := range jobs {
+				if ctx.Err() != nil {
+					resMu.Lock()
+					delays[name] = -1
+					resMu.Unlock()
+					continue
+				}
+				d, err := c.kernel.Delay(name, url)
+				resMu.Lock()
+				if err != nil {
+					delays[name] = -1
+				} else {
+					delays[name] = d
+				}
+				resMu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	return v1.DelayReport{Delays: delays}
+}
+
+// ReconcileNetwork refreshes OS proxy, DNS caches, and TUN interface bindings
+// after macOS sleep/wake cycles or Wi-Fi/Ethernet transitions.
+func (c *Controller) ReconcileNetwork(ctx context.Context) (v1.StateSnapshot, error) {
+	c.mu.Lock()
+	if !c.connected {
+		snap := c.snapshotLocked()
+		c.mu.Unlock()
+		return snap, nil
+	}
+	var err error
+	c.kernel.FlushDNS()
+	if c.tunnelMode == v1.TunnelSystemProxy {
+		err = c.syncSysProxyLocked()
+	} else {
+		_ = c.kernel.CloseAllConnections()
+		var cfg []byte
+		if cfg, err = c.compileLocked(); err == nil {
+			err = c.kernel.Reload(cfg)
+			if err == nil {
+				c.reapplySelectedNodeLocked()
+			}
 		}
 	}
-	return v1.DelayReport{Delays: delays}
+	if err != nil {
+		c.lastError = err.Error()
+	} else {
+		c.lastError = ""
+	}
+	c.saveRuntimeStateLocked()
+	snap := c.snapshotLocked()
+	c.mu.Unlock()
+	c.notify(snap)
+	return snap, err
 }
 
 // TailnetList lists embedded + discovered desktop system Tailnet profiles.
@@ -603,8 +986,12 @@ func (c *Controller) RemoveTailnet(id string) (v1.TailnetListResult, error) {
 	c.mu.Lock()
 	if wasActive && c.connected {
 		if cfg, err := c.compileLocked(); err == nil {
-			_ = c.kernel.Reload(cfg)
+			if err := c.kernel.Reload(cfg); err == nil {
+				c.reapplySelectedNodeLocked()
+			}
 		}
+		_ = c.syncSysProxyLocked()
+		c.saveRuntimeStateLocked()
 	}
 	snap := c.snapshotLocked()
 	c.mu.Unlock()
@@ -612,8 +999,9 @@ func (c *Controller) RemoveTailnet(id string) (v1.TailnetListResult, error) {
 	return c.tsMgr.List(), nil
 }
 
-// SwitchTailnet enforces single-active switching and atomically reloads the overlay.
+// SwitchTailnet enforces single-active switching with validated reload and rollback.
 func (c *Controller) SwitchTailnet(id string) (v1.StateSnapshot, error) {
+	prevID := c.tsMgr.ActiveID()
 	if _, err := c.tsMgr.Switch(id); err != nil {
 		return c.Snapshot(), err
 	}
@@ -622,20 +1010,34 @@ func (c *Controller) SwitchTailnet(id string) (v1.StateSnapshot, error) {
 	if c.connected {
 		var cfg []byte
 		if cfg, err = c.compileLocked(); err == nil {
-			err = c.kernel.Reload(cfg)
+			if err = c.kernel.Validate(cfg); err == nil {
+				err = c.kernel.Reload(cfg)
+			}
 		}
-		if spErr := c.syncSysProxyLocked(); spErr != nil && err == nil {
+		if err != nil {
+			_ = c.tsMgr.RestoreActiveID(prevID)
+			c.lastError = err.Error()
+			snap := c.snapshotLocked()
+			c.mu.Unlock()
+			c.notify(snap)
+			return snap, err
+		}
+		c.reapplySelectedNodeLocked()
+		if spErr := c.syncSysProxyLocked(); spErr != nil {
 			err = spErr
 		}
 	}
+	c.lastError = ""
+	c.saveRuntimeStateLocked()
 	snap := c.snapshotLocked()
 	c.mu.Unlock()
 	c.notify(snap)
 	return snap, err
 }
 
-// DisconnectTailnet deactivates any active Tailnet and reloads the overlay.
+// DisconnectTailnet deactivates any active Tailnet with validated reload and rollback.
 func (c *Controller) DisconnectTailnet() (v1.StateSnapshot, error) {
+	prevID := c.tsMgr.ActiveID()
 	if err := c.tsMgr.Disconnect(); err != nil {
 		return c.Snapshot(), err
 	}
@@ -644,12 +1046,25 @@ func (c *Controller) DisconnectTailnet() (v1.StateSnapshot, error) {
 	if c.connected {
 		var cfg []byte
 		if cfg, err = c.compileLocked(); err == nil {
-			err = c.kernel.Reload(cfg)
+			if err = c.kernel.Validate(cfg); err == nil {
+				err = c.kernel.Reload(cfg)
+			}
 		}
-		if spErr := c.syncSysProxyLocked(); spErr != nil && err == nil {
+		if err != nil {
+			_ = c.tsMgr.RestoreActiveID(prevID)
+			c.lastError = err.Error()
+			snap := c.snapshotLocked()
+			c.mu.Unlock()
+			c.notify(snap)
+			return snap, err
+		}
+		c.reapplySelectedNodeLocked()
+		if spErr := c.syncSysProxyLocked(); spErr != nil {
 			err = spErr
 		}
 	}
+	c.lastError = ""
+	c.saveRuntimeStateLocked()
 	snap := c.snapshotLocked()
 	c.mu.Unlock()
 	c.notify(snap)
@@ -665,7 +1080,11 @@ func (c *Controller) SetTailnetOptions(p v1.TailnetOptionsParams) (v1.TailnetPro
 	c.mu.Lock()
 	if c.connected && c.tsMgr.ActiveID() == p.ID {
 		if cfg, err := c.compileLocked(); err == nil {
-			_ = c.kernel.Reload(cfg)
+			if c.kernel.Validate(cfg) == nil {
+				if c.kernel.Reload(cfg) == nil {
+					c.reapplySelectedNodeLocked()
+				}
+			}
 		}
 	}
 	snap := c.snapshotLocked()
@@ -674,13 +1093,18 @@ func (c *Controller) SetTailnetOptions(p v1.TailnetOptionsParams) (v1.TailnetPro
 	return prof, nil
 }
 
-// RunDiag calls /sub/<token>/diag/ping against the bound panel.
+// RunDiag calls /sub/<token>/diag/ping, routing through the local mixed port when
+// connected in System Proxy mode so the check verifies the real proxy exit IP.
 func (c *Controller) RunDiag(ctx context.Context) v1.DiagResult {
 	c.mu.Lock()
 	base, tok := c.account.BaseURL, c.account.Token
+	proxyURL := ""
+	if c.connected && c.tunnelMode == v1.TunnelSystemProxy {
+		proxyURL = fmt.Sprintf("http://127.0.0.1:%d", c.mixedPort)
+	}
 	c.mu.Unlock()
 	if tok == "" {
 		return v1.DiagResult{OK: false, ErrorMessage: "no account bound"}
 	}
-	return c.subClient.PingDiag(ctx, sub.ParsedSubscription{BaseURL: base, Token: tok})
+	return c.subClient.PingDiagWithProxy(ctx, sub.ParsedSubscription{BaseURL: base, Token: tok}, proxyURL)
 }

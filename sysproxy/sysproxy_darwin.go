@@ -3,12 +3,17 @@
 package sysproxy
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
+
+const networkSetupTimeout = 5 * time.Second
 
 // CommandRunner abstracts `networksetup` execution for unit testing.
 type CommandRunner interface {
@@ -18,10 +23,13 @@ type CommandRunner interface {
 type osRunner struct{}
 
 func (osRunner) Run(name string, args ...string) ([]byte, error) {
-	return exec.Command(name, args...).CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), networkSetupTimeout)
+	defer cancel()
+	return exec.CommandContext(ctx, name, args...).CombinedOutput()
 }
 
-// DarwinManager configures macOS Wi-Fi/Ethernet system proxies via `networksetup`.
+// DarwinManager configures macOS Wi-Fi/Ethernet system proxies via `networksetup`
+// with per-command timeouts, crash cleanup, and Proxy Guard drift detection.
 type DarwinManager struct {
 	mu      sync.Mutex
 	runner  CommandRunner
@@ -52,7 +60,10 @@ func (d *DarwinManager) Enable(host string, port int, bypass []string) error {
 	if len(services) == 0 {
 		return fmt.Errorf("sysproxy: no active macOS network services found")
 	}
+	return d.applyToServicesLocked(services, host, port, bypass)
+}
 
+func (d *DarwinManager) applyToServicesLocked(services []string, host string, port int, bypass []string) error {
 	portStr := strconv.Itoa(port)
 	var firstErr error
 	for _, svc := range services {
@@ -85,16 +96,133 @@ func (d *DarwinManager) Disable() error {
 	if len(d.touched) == 0 {
 		return nil
 	}
-	var firstErr error
+	err := d.disableListLocked(d.touched)
+	d.touched = nil
+	return err
+}
+
+// TouchedServices returns a copy of network services modified by this manager.
+func (d *DarwinManager) TouchedServices() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return slices.Clone(d.touched)
+}
+
+// DisableServices cleans up persisted dirty services and any active service still
+// pointing at localhost after an unclean shutdown.
+func (d *DarwinManager) DisableServices(services []string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	targetSet := make(map[string]struct{}, len(services)+len(d.touched))
+	var targets []string
+	add := func(svc string) {
+		s := strings.TrimSpace(svc)
+		if s == "" {
+			return
+		}
+		if _, exists := targetSet[s]; exists {
+			return
+		}
+		targetSet[s] = struct{}{}
+		targets = append(targets, s)
+	}
+
+	for _, svc := range services {
+		add(svc)
+	}
 	for _, svc := range d.touched {
+		add(svc)
+	}
+	if active, err := d.activeServices(); err == nil {
+		for _, svc := range active {
+			if d.isPointingToHost(svc, "-getwebproxy", "127.0.0.1") ||
+				d.isPointingToHost(svc, "-getsocksfirewallproxy", "127.0.0.1") {
+				add(svc)
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	err := d.disableListLocked(targets)
+	d.touched = nil
+	return err
+}
+
+// EnsureApplied checks active services and re-applies system proxy settings only
+// if macOS cleared or changed them (e.g., after Wi-Fi/SSID switching or wake).
+func (d *DarwinManager) EnsureApplied(host string, port int, bypass []string) (bool, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	services, err := d.activeServices()
+	if err != nil {
+		return false, err
+	}
+	if len(services) == 0 {
+		return false, nil
+	}
+
+	portStr := strconv.Itoa(port)
+	var drifted []string
+	for _, svc := range services {
+		webOK := d.proxyMatches(svc, "-getwebproxy", host, portStr)
+		secOK := d.proxyMatches(svc, "-getsecurewebproxy", host, portStr)
+		socksOK := d.proxyMatches(svc, "-getsocksfirewallproxy", host, portStr)
+		if !webOK || !secOK || !socksOK {
+			drifted = append(drifted, svc)
+		}
+	}
+	if len(drifted) == 0 {
+		return false, nil
+	}
+	return true, d.applyToServicesLocked(drifted, host, port, bypass)
+}
+
+func (d *DarwinManager) disableListLocked(services []string) error {
+	var firstErr error
+	for _, svc := range services {
 		for _, flag := range []string{"-setwebproxystate", "-setsecurewebproxystate", "-setsocksfirewallproxystate"} {
 			if out, err := d.runner.Run("networksetup", flag, svc, "off"); err != nil && firstErr == nil {
 				firstErr = fmt.Errorf("networksetup %s %s off: %w (%s)", flag, svc, err, strings.TrimSpace(string(out)))
 			}
 		}
 	}
-	d.touched = nil
 	return firstErr
+}
+
+func (d *DarwinManager) proxyMatches(svc, flag, wantHost, wantPort string) bool {
+	out, err := d.runner.Run("networksetup", flag, svc)
+	if err != nil {
+		return false
+	}
+	enabled, server, port := parseProxyOutput(string(out))
+	return enabled && server == wantHost && port == wantPort
+}
+
+func (d *DarwinManager) isPointingToHost(svc, flag, host string) bool {
+	out, err := d.runner.Run("networksetup", flag, svc)
+	if err != nil {
+		return false
+	}
+	enabled, server, _ := parseProxyOutput(string(out))
+	return enabled && server == host
+}
+
+func parseProxyOutput(text string) (enabled bool, server, port string) {
+	for _, raw := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(raw)
+		if strings.HasPrefix(line, "Enabled:") {
+			val := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(line, "Enabled:")))
+			enabled = (val == "yes")
+		} else if strings.HasPrefix(line, "Server:") {
+			server = strings.TrimSpace(strings.TrimPrefix(line, "Server:"))
+		} else if strings.HasPrefix(line, "Port:") {
+			port = strings.TrimSpace(strings.TrimPrefix(line, "Port:"))
+		}
+	}
+	return enabled, server, port
 }
 
 func (d *DarwinManager) markTouchedLocked(svc string) {

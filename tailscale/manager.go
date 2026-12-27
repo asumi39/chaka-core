@@ -104,7 +104,38 @@ func (m *Manager) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(m.storePath(), raw, 0o600)
+	path := m.storePath()
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tailnets-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // AddEmbedded creates an isolated embedded tsnet profile.
@@ -249,6 +280,14 @@ func (m *Manager) Disconnect() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.activeID = ""
+	return m.saveLocked()
+}
+
+// RestoreActiveID restores a previous active profile ID (used for atomic rollback).
+func (m *Manager) RestoreActiveID(id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.activeID = id
 	return m.saveLocked()
 }
 

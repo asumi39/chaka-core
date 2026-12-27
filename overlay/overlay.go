@@ -36,6 +36,7 @@ type EmbeddedTailnet struct {
 // Options controls deterministic overlay compilation.
 type Options struct {
 	Mode           string // "rule" | "global"
+	MixedPort      int
 	EnableTUN      bool
 	ControllerAddr string
 	ActiveTailnet  *EmbeddedTailnet
@@ -65,6 +66,13 @@ func Compile(baseYAML []byte, opts Options) ([]byte, error) {
 	if opts.Mode == "rule" || opts.Mode == "global" {
 		setMapScalar(root, "mode", opts.Mode)
 	}
+	if opts.MixedPort > 0 {
+		setMapScalarTag(root, "mixed-port", "!!int", fmt.Sprintf("%d", opts.MixedPort))
+		// Remove legacy split ports so HTTP/HTTPS/SOCKS5 all share the unified mixed-port.
+		removeMapKeys(root, "port", "socks-port")
+	}
+	// Desktop client overlays bind strictly to loopback to prevent LAN exposure and firewall prompts.
+	setMapScalarTag(root, "allow-lan", "!!bool", "false")
 	if opts.ControllerAddr != "" {
 		setMapScalar(root, "external-controller", opts.ControllerAddr)
 	}
@@ -88,14 +96,17 @@ func Compile(baseYAML []byte, opts Options) ([]byte, error) {
 		setMapScalarTag(tunNode, "enable", "!!bool", "false")
 	}
 	excludeSeq := ensureMapSequence(tunNode, "route-exclude-address")
+	ensureSeqStrings(excludeSeq, "127.0.0.0/8", "169.254.0.0/16")
 	if embeddedActive {
 		removeSeqStrings(excludeSeq, TailscaleCGNATv4, TailscaleCGNATv6)
 	} else {
 		ensureSeqStrings(excludeSeq, TailscaleCGNATv4, TailscaleCGNATv6)
 	}
 
-	// 2. DNS nameserver-policy["+.ts.net"]
+	// 2. DNS listener (loopback only) + nameserver-policy["+.ts.net"]
 	dnsNode := ensureMapMapping(root, "dns")
+	setMapScalarTag(dnsNode, "enable", "!!bool", "true")
+	setMapScalar(dnsNode, "listen", "127.0.0.1:1053")
 	policyNode := ensureMapMapping(dnsNode, "nameserver-policy")
 	if embeddedActive {
 		setMapSeqStrings(policyNode, TailscaleDomainPolicyKey, []string{"ts://" + tsProxyName})
@@ -260,6 +271,21 @@ func setMapScalarTag(m *yaml.Node, key, tag, val string) {
 		scalarNode(key),
 		&yaml.Node{Kind: yaml.ScalarNode, Tag: tag, Value: val},
 	)
+}
+
+func removeMapKeys(m *yaml.Node, keys ...string) {
+	drop := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		drop[k] = struct{}{}
+	}
+	kept := make([]*yaml.Node, 0, len(m.Content))
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if _, ok := drop[m.Content[i].Value]; ok {
+			continue
+		}
+		kept = append(kept, m.Content[i], m.Content[i+1])
+	}
+	m.Content = kept
 }
 
 func ensureMapMapping(m *yaml.Node, key string) *yaml.Node {

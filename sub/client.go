@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -81,11 +82,57 @@ type Client struct {
 	BaseURLOverride string // for unit tests only; falls back to CHAKA_API_BASE or DefaultBaseURL
 }
 
-// NewClient creates a native Chaka backend client.
+// NewClient creates a native Chaka backend client with explicit transport timeouts.
 func NewClient() *Client {
 	return &Client{
-		HTTP: &http.Client{Timeout: 15 * time.Second},
+		HTTP: &http.Client{
+			Timeout: 15 * time.Second,
+			Transport: &http.Transport{
+				Proxy:                 http.ProxyFromEnvironment,
+				DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+				TLSHandshakeTimeout:   8 * time.Second,
+				ResponseHeaderTimeout: 10 * time.Second,
+				IdleConnTimeout:       30 * time.Second,
+				MaxIdleConnsPerHost:   4,
+			},
+		},
 	}
+}
+
+func (c *Client) doWithDirectFallback(req *http.Request) (*http.Response, error) {
+	httpClient := c.HTTP
+	if httpClient == nil {
+		httpClient = NewClient().HTTP
+	}
+	resp, err := httpClient.Do(req)
+	if err == nil {
+		return resp, nil
+	}
+	if req.Context().Err() != nil {
+		return nil, err
+	}
+	select {
+	case <-time.After(300 * time.Millisecond):
+	case <-req.Context().Done():
+		return nil, err
+	}
+	directTransport := &http.Transport{
+		Proxy:                 nil,
+		DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   8 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
+		DisableKeepAlives:     true,
+	}
+	directClient := &http.Client{
+		Timeout:   15 * time.Second,
+		Transport: directTransport,
+	}
+	retryReq := req.Clone(req.Context())
+	retryResp, retryErr := directClient.Do(retryReq)
+	if retryErr != nil {
+		return nil, err
+	}
+	return retryResp, nil
 }
 
 func (c *Client) effectiveBase(parsedBase string) string {
@@ -191,7 +238,7 @@ func (c *Client) FetchBootstrap(ctx context.Context, sub ParsedSubscription) (Bo
 	}
 	req.Header.Set("User-Agent", UserAgent())
 
-	resp, err := httpClient.Do(req)
+	resp, err := c.doWithDirectFallback(req)
 	if err != nil {
 		return BootstrapResult{}, fmt.Errorf("bootstrap request failed: %w", err)
 	}
@@ -296,7 +343,7 @@ func (c *Client) FetchConfig(ctx context.Context, sub ParsedSubscription, etag s
 		req.Header.Set("If-None-Match", strings.TrimSpace(etag))
 	}
 
-	resp, err := httpClient.Do(req)
+	resp, err := c.doWithDirectFallback(req)
 	if err != nil {
 		return ConfigResult{}, fmt.Errorf("fetch config: %w", err)
 	}
@@ -335,7 +382,7 @@ func (c *Client) Fetch(ctx context.Context, sub ParsedSubscription) (FetchResult
 	}
 	req.Header.Set("User-Agent", UserAgent())
 
-	resp, err := httpClient.Do(req)
+	resp, err := c.doWithDirectFallback(req)
 	if err != nil {
 		return FetchResult{}, fmt.Errorf("fetch subscription: %w", err)
 	}
@@ -487,11 +534,30 @@ func GroupNodes(yamlBytes []byte) ([]v1.NodeGroup, error) {
 	return GroupStructuredNodes(items), nil
 }
 
-// PingDiag calls /sub/<token>/diag/ping and returns RTT and observed exit metadata.
+// PingDiag calls /sub/<token>/diag/ping directly and returns RTT and observed exit metadata.
 func (c *Client) PingDiag(ctx context.Context, sub ParsedSubscription) v1.DiagResult {
+	return c.PingDiagWithProxy(ctx, sub, "")
+}
+
+// PingDiagWithProxy calls /sub/<token>/diag/ping, optionally routing through a local proxy URL
+// so System Proxy mode verifies the real proxy exit IP.
+func (c *Client) PingDiagWithProxy(ctx context.Context, sub ParsedSubscription, proxyURL string) v1.DiagResult {
 	httpClient := c.HTTP
-	if httpClient == nil {
-		httpClient = http.DefaultClient
+	if proxyURL != "" {
+		if pu, err := url.Parse(proxyURL); err == nil {
+			httpClient = &http.Client{
+				Timeout: 12 * time.Second,
+				Transport: &http.Transport{
+					Proxy:                 http.ProxyURL(pu),
+					DialContext:           (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
+					TLSHandshakeTimeout:   8 * time.Second,
+					ResponseHeaderTimeout: 10 * time.Second,
+					DisableKeepAlives:     true,
+				},
+			}
+		}
+	} else if httpClient == nil {
+		httpClient = NewClient().HTTP
 	}
 	base := c.effectiveBase(sub.BaseURL)
 	endpoint := fmt.Sprintf("%s/sub/%s/diag/ping", base, sub.Token)

@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/asumi39/chaka-core/engine"
 	v1 "github.com/asumi39/chaka-core/protocol/v1"
@@ -25,8 +26,14 @@ func NewServer(ctrl *engine.Controller) *Server {
 }
 
 // Dispatch processes one JSON-RPC v1 request envelope and returns its response.
-func (s *Server) Dispatch(ctx context.Context, raw []byte) v1.Response {
+func (s *Server) Dispatch(ctx context.Context, raw []byte) (resp v1.Response) {
 	var req v1.Request
+	defer func() {
+		if r := recover(); r != nil {
+			resp = errResp(req.ID, "internal_panic", fmt.Sprintf("internal error: %v", r))
+		}
+	}()
+
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return errResp("", "invalid_json", err.Error())
 	}
@@ -94,7 +101,15 @@ func (s *Server) Dispatch(ctx context.Context, raw []byte) v1.Response {
 		if err := decodeParams(req.Params, &p); err != nil {
 			return errResp(req.ID, "bad_params", err.Error())
 		}
-		return ok(s.ctrl.TestDelays(p))
+		dctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		return ok(s.ctrl.TestDelaysContext(dctx, p))
+	case "network.reconcile":
+		snap, err := s.ctrl.ReconcileNetwork(ctx)
+		if err != nil {
+			return errResp(req.ID, "reconcile_failed", err.Error())
+		}
+		return ok(snap)
 	case "tailnet.list":
 		return ok(s.ctrl.TailnetList())
 	case "tailnet.addEmbedded":
@@ -155,12 +170,19 @@ func (s *Server) ListenUnix(ctx context.Context, socketPath string) error {
 	return s.ListenUnixWithOwner(ctx, socketPath, -1)
 }
 
-// ListenUnixWithOwner serves JSON-RPC v1 connections and optionally chowns the
-// socket to socketUID (used when running as a root LaunchDaemon on macOS).
+// ListenUnixWithOwner serves JSON-RPC v1 connections, guards against clobbering
+// an already-active daemon socket, and optionally chowns the socket to socketUID.
 func (s *Server) ListenUnixWithOwner(ctx context.Context, socketPath string, socketUID int) error {
 	if err := os.MkdirAll(filepath.Dir(socketPath), 0o755); err != nil {
 		return fmt.Errorf("ipc: mkdir socket dir: %w", err)
 	}
+
+	// Singleton check: refuse to steal a live socket belonging to another daemon instance.
+	if conn, err := net.DialTimeout("unix", socketPath, 250*time.Millisecond); err == nil {
+		_ = conn.Close()
+		return fmt.Errorf("ipc: another chaka-daemon is already running on %s", socketPath)
+	}
+
 	_ = os.Remove(socketPath)
 	ln, err := net.Listen("unix", socketPath)
 	if err != nil {
@@ -201,12 +223,17 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	scanner := bufio.NewScanner(conn)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	enc := json.NewEncoder(conn)
-	for scanner.Scan() {
+	for {
+		_ = conn.SetReadDeadline(time.Now().Add(45 * time.Second))
+		if !scanner.Scan() {
+			return
+		}
 		line := scanner.Bytes()
 		if len(line) == 0 {
 			continue
 		}
 		resp := s.Dispatch(ctx, line)
+		_ = conn.SetWriteDeadline(time.Now().Add(45 * time.Second))
 		if err := enc.Encode(resp); err != nil {
 			return
 		}
