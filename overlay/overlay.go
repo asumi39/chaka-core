@@ -121,7 +121,11 @@ func Compile(baseYAML []byte, opts Options) ([]byte, error) {
 		proxiesSeq.Content = append(proxiesSeq.Content, buildTailscaleProxyNode(tsProxyName, opts.ActiveTailnet))
 	}
 
-	// 4. Rules: rewrite Tailscale CIDRs + inject ts.net suffix and custom subnets when embedded
+	// 4. Proxy groups: ensure GLOBAL exists and defaults to PROXY (never DIRECT)
+	// so mihomo's `mode: global` routes all traffic through the user's selected node.
+	ensureGlobalProxyGroup(root)
+
+	// 5. Rules: rewrite Tailscale CIDRs + inject ts.net suffix and custom subnets when embedded
 	rulesSeq := ensureMapSequence(root, "rules")
 	rewriteRules(rulesSeq, embeddedActive, tsProxyName, opts.ActiveTailnet)
 
@@ -130,6 +134,36 @@ func Compile(baseYAML []byte, opts Options) ([]byte, error) {
 		return nil, fmt.Errorf("overlay: marshal yaml: %w", err)
 	}
 	return out, nil
+}
+
+func ensureGlobalProxyGroup(root *yaml.Node) {
+	groupsNode, _ := findMapValue(root, "proxy-groups")
+	if groupsNode == nil || groupsNode.Kind != yaml.SequenceNode {
+		return
+	}
+	hasProxy := false
+	hasGlobal := false
+	for _, item := range groupsNode.Content {
+		if item.Kind != yaml.MappingNode {
+			continue
+		}
+		if n, _ := findMapValue(item, "name"); n != nil {
+			switch n.Value {
+			case "PROXY":
+				hasProxy = true
+			case "GLOBAL":
+				hasGlobal = true
+			}
+		}
+	}
+	if !hasProxy || hasGlobal {
+		return
+	}
+	g := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	setMapScalar(g, "name", "GLOBAL")
+	setMapScalar(g, "type", "select")
+	setMapSeqStrings(g, "proxies", []string{"PROXY", "DIRECT"})
+	groupsNode.Content = append(groupsNode.Content, g)
 }
 
 func buildTailscaleProxyNode(name string, ts *EmbeddedTailnet) *yaml.Node {

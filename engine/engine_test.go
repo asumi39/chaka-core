@@ -152,6 +152,9 @@ func TestSelectNodeFastModeSwitchAndReloadRollback(t *testing.T) {
 	if got := k.selected[v1.DefaultProxyGroup]; got != "🇯🇵DR-Hysteria2" {
 		t.Fatalf("expected selectedNode reapplied on Connect, got %q", got)
 	}
+	if got := k.selected[globalProxyGroup]; got != "🇯🇵DR-Hysteria2" {
+		t.Fatalf("expected GLOBAL group synced on Connect, got %q", got)
+	}
 
 	// Switching Smart <-> Global while connected uses fast in-place mode swap (no full Reload).
 	reloadsBefore := k.reloadCount
@@ -163,6 +166,9 @@ func TestSelectNodeFastModeSwitchAndReloadRollback(t *testing.T) {
 		t.Fatalf("expected SetModeFast without Reload, reloadBefore=%d after=%d mode=%s closedBefore=%d after=%d",
 			reloadsBefore, k.reloadCount, k.lastMode, closedBefore, k.closedCount)
 	}
+	if got := k.selected[globalProxyGroup]; got != "🇯🇵DR-Hysteria2" {
+		t.Fatalf("expected GLOBAL synced after SetModeFast(global), got %q", got)
+	}
 
 	// Selecting node while connected closes active connections.
 	closedBefore = k.closedCount
@@ -171,6 +177,9 @@ func TestSelectNodeFastModeSwitchAndReloadRollback(t *testing.T) {
 	}
 	if k.closedCount <= closedBefore {
 		t.Fatalf("expected CloseAllConnections on live node switch")
+	}
+	if got := k.selected[globalProxyGroup]; got != "🇺🇸DR-Hysteria2" {
+		t.Fatalf("expected GLOBAL updated on live SelectNode, got %q", got)
 	}
 
 	// Tailnet switch rolls back activeID if Reload fails.

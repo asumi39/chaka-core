@@ -64,8 +64,13 @@ type parsedCfg struct {
 		DNSHijack           []string `yaml:"dns-hijack"`
 		RouteExcludeAddress []string `yaml:"route-exclude-address"`
 	} `yaml:"tun"`
-	Proxies []map[string]any `yaml:"proxies"`
-	Rules   []string         `yaml:"rules"`
+	Proxies     []map[string]any `yaml:"proxies"`
+	ProxyGroups []struct {
+		Name    string   `yaml:"name"`
+		Type    string   `yaml:"type"`
+		Proxies []string `yaml:"proxies"`
+	} `yaml:"proxy-groups"`
+	Rules []string `yaml:"rules"`
 }
 
 func decode(t *testing.T, b []byte) parsedCfg {
@@ -267,5 +272,17 @@ rules:
 	if !slices.Contains(cfg.TUN.RouteExcludeAddress, "127.0.0.0/8") ||
 		!slices.Contains(cfg.TUN.RouteExcludeAddress, "169.254.0.0/16") {
 		t.Fatalf("expected local safety excludes, got %v", cfg.TUN.RouteExcludeAddress)
+	}
+	foundGlobal := false
+	for _, g := range cfg.ProxyGroups {
+		if g.Name == "GLOBAL" {
+			foundGlobal = true
+			if g.Type != "select" || len(g.Proxies) == 0 || g.Proxies[0] != "PROXY" {
+				t.Fatalf("expected GLOBAL group defaulting to PROXY, got %+v", g)
+			}
+		}
+	}
+	if !foundGlobal {
+		t.Fatalf("expected overlay to inject GLOBAL proxy group, got %+v", cfg.ProxyGroups)
 	}
 }

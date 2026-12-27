@@ -19,7 +19,10 @@ import (
 	"github.com/asumi39/chaka-core/tailscale"
 )
 
-const CoreVersion = "0.2.0"
+const (
+	CoreVersion      = "0.2.0"
+	globalProxyGroup = "GLOBAL"
+)
 
 // Kernel abstracts the embedded mihomo core (v1.19.36+).
 type Kernel interface {
@@ -365,6 +368,14 @@ func (c *Controller) normalizeSelectedNodeLocked() {
 	}
 }
 
+func (c *Controller) syncGlobalGroupLocked(nodeName string) {
+	if err := c.kernel.SelectProxy(globalProxyGroup, nodeName); err != nil {
+		if err2 := c.kernel.SelectProxy(globalProxyGroup, v1.DefaultProxyGroup); err2 != nil {
+			log.Printf("engine: sync %s group failed: %v", globalProxyGroup, err2)
+		}
+	}
+}
+
 func (c *Controller) reapplySelectedNodeLocked() {
 	c.normalizeSelectedNodeLocked()
 	if c.selectedNode == "" {
@@ -373,6 +384,7 @@ func (c *Controller) reapplySelectedNodeLocked() {
 	if err := c.kernel.SelectProxy(v1.DefaultProxyGroup, c.selectedNode); err != nil {
 		log.Printf("engine: reapply selected node %q failed: %v", c.selectedNode, err)
 	}
+	c.syncGlobalGroupLocked(c.selectedNode)
 }
 
 // StartBackground launches Proxy Guard (10s) and subscription auto-refresh (15m)
@@ -801,6 +813,8 @@ func (c *Controller) SetMode(p v1.SetModeParams) (v1.StateSnapshot, error) {
 	if c.connected && modeOnly {
 		if err = c.kernel.SetModeFast(string(nextMode)); err == nil {
 			c.mode = nextMode
+			c.reapplySelectedNodeLocked()
+			_ = c.kernel.CloseAllConnections()
 		}
 	} else if c.connected && (nextTunnel != prevTunnel || nextMode != prevMode) {
 		var cfg []byte
@@ -849,6 +863,9 @@ func (c *Controller) SelectNode(p v1.SelectNodeParams) (v1.StateSnapshot, error)
 		if err := c.kernel.SelectProxy(group, p.Node); err != nil {
 			c.mu.Unlock()
 			return c.Snapshot(), err
+		}
+		if group == v1.DefaultProxyGroup {
+			c.syncGlobalGroupLocked(p.Node)
 		}
 		_ = c.kernel.CloseAllConnections()
 	}

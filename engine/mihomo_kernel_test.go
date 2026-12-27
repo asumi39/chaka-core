@@ -6,8 +6,11 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/metacubex/mihomo/adapter"
+	"github.com/metacubex/mihomo/adapter/outboundgroup"
 	"github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/hub/executor"
+	"github.com/metacubex/mihomo/tunnel"
 
 	"github.com/asumi39/chaka-core/overlay"
 )
@@ -138,6 +141,92 @@ rules:
 	tunCfg := cfg.General.Tun
 	if !tunCfg.Enable || !tunCfg.AutoRoute || !tunCfg.AutoDetectInterface || len(tunCfg.DNSHijack) == 0 {
 		t.Fatalf("unexpected parsed mihomo Tun config: %+v", tunCfg)
+	}
+}
+
+func TestGlobalModeRoutesThroughSelectedProxyNotDirect(t *testing.T) {
+	dataDir := t.TempDir()
+	mk, err := NewMihomoKernel(dataDir)
+	if err != nil {
+		t.Fatalf("NewMihomoKernel failed: %v", err)
+	}
+	defer func() { _ = mk.Stop() }()
+
+	const baseYAML = `
+mixed-port: 0
+allow-lan: false
+log-level: warning
+mode: rule
+dns:
+  enable: true
+  listen: 127.0.0.1:0
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  default-nameserver:
+    - 223.5.5.5
+  nameserver:
+    - "https://223.5.5.5/dns-query"
+tun:
+  enable: false
+proxies:
+  - name: "🇺🇸DR-Hysteria2"
+    type: hysteria2
+    server: edge1.asumi.xyz
+    port: 443
+    password: "test-password"
+    sni: edge1.asumi.xyz
+  - name: "🇯🇵DR-Hysteria2"
+    type: hysteria2
+    server: edge2.asumi.xyz
+    port: 443
+    password: "test-password"
+    sni: edge2.asumi.xyz
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - "🇺🇸DR-Hysteria2"
+      - "🇯🇵DR-Hysteria2"
+      - DIRECT
+rules:
+  - MATCH,PROXY
+`
+	compiled, err := overlay.Compile([]byte(baseYAML), overlay.Options{
+		Mode:      "global",
+		EnableTUN: false,
+	})
+	if err != nil {
+		t.Fatalf("overlay.Compile failed: %v", err)
+	}
+	if err := mk.Start(compiled); err != nil {
+		t.Fatalf("mk.Start failed: %v", err)
+	}
+	if err := mk.SelectProxy("PROXY", "🇯🇵DR-Hysteria2"); err != nil {
+		t.Fatalf("SelectProxy PROXY failed: %v", err)
+	}
+
+	globalRaw, ok := tunnel.Proxies()["GLOBAL"]
+	if !ok {
+		t.Fatalf("expected GLOBAL proxy group in live mihomo tunnel")
+	}
+	sel, ok := globalRaw.(*adapter.Proxy).ProxyAdapter.(*outboundgroup.Selector)
+	if !ok {
+		t.Fatalf("expected GLOBAL to be a Selector group, got %T", globalRaw)
+	}
+	if got := sel.Now(); got != "PROXY" {
+		t.Fatalf("expected GLOBAL to default to PROXY, got %q", got)
+	}
+	// Unwrap hop-by-hop (GLOBAL -> PROXY -> 🇯🇵DR-Hysteria2) to verify terminal outbound.
+	cur := globalRaw
+	for i := 0; i < 4; i++ {
+		next := cur.Unwrap(nil, true)
+		if next == nil || next == cur {
+			break
+		}
+		cur = next
+	}
+	if cur.Name() != "🇯🇵DR-Hysteria2" {
+		t.Fatalf("expected GLOBAL chain to resolve to 🇯🇵DR-Hysteria2 (not DIRECT), got %q", cur.Name())
 	}
 }
 
