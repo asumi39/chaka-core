@@ -26,7 +26,7 @@ import (
 
 const (
 	DefaultBaseURL   = "https://cdn.asumi.xyz"
-	DefaultAliasFile = "asumi.yaml"
+	DefaultAliasFile = "chaka.yaml"
 	ClientVersion    = "0.2.0"
 	MihomoUAVersion  = "1.19.36"
 )

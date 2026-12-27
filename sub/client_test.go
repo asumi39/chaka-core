@@ -31,7 +31,7 @@ func TestParseSubURLVariants(t *testing.T) {
 		if got.BaseURL != tc.wantBase || got.Token != tc.wantTok {
 			t.Fatalf("ParseSubURL(%q) = %+v", tc.input, got)
 		}
-		if !strings.HasSuffix(got.URL, "/sub/"+tc.wantTok+"/asumi.yaml") {
+		if !strings.HasSuffix(got.URL, "/sub/"+tc.wantTok+"/chaka.yaml") {
 			t.Fatalf("unexpected normalized URL: %s", got.URL)
 		}
 	}
@@ -119,7 +119,7 @@ proxies:
   - { name: "🇯🇵DR-Hysteria2", type: hysteria2 }
 `
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("profile-title", base64.StdEncoding.EncodeToString([]byte("asumi")))
+		w.Header().Set("profile-title", base64.StdEncoding.EncodeToString([]byte("Chaka")))
 		w.Header().Set("profile-update-interval", "24")
 		w.Header().Set("subscription-userinfo", "upload=1; download=2; total=100; expire=0")
 		_, _ = w.Write([]byte(yamlBody))
@@ -129,7 +129,7 @@ proxies:
 	client := NewClient()
 	parsed, _ := ParseSubURL(srv.URL + "/sub/tok123456789")
 	res, err := client.Fetch(context.Background(), parsed)
-	if err != nil || res.Title != "asumi" || len(res.Groups) != 2 {
+	if err != nil || res.Title != "Chaka" || len(res.Groups) != 2 {
 		t.Fatalf("legacy fallback failed: res=%+v err=%v", res, err)
 	}
 }

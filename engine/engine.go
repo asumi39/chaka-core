@@ -349,7 +349,7 @@ func (c *Controller) BindAccount(ctx context.Context, input string) (v1.StateSna
 			Token:              parsed.Token,
 			Code:               boot.Code,
 			ExpiresAt:          boot.ExpiresAt,
-			Title:              "asumi",
+			Title:              "Chaka",
 			ConfigETag:         etag,
 			UpdateIntervalSecs: boot.UpdateIntervalSecs,
 			LastRefreshUnix:    boot.FetchedAtUnix,
