@@ -43,7 +43,7 @@ func (s *Server) Dispatch(ctx context.Context, raw []byte) v1.Response {
 		return ok(s.ctrl.Version())
 	case "state.get":
 		return ok(s.ctrl.Snapshot())
-	case "account.bind":
+	case "account.bind", "account.signIn":
 		var p v1.BindAccountParams
 		if err := decodeParams(req.Params, &p); err != nil {
 			return errResp(req.ID, "bad_params", err.Error())

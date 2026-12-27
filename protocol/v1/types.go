@@ -73,17 +73,28 @@ type VersionInfo struct {
 	KernelMode       string `json:"kernelMode"`
 }
 
-// AccountInfo holds non-secret subscription metadata shown in UI.
-type AccountInfo struct {
-	Bound              bool   `json:"bound"`
-	BaseURL            string `json:"baseUrl,omitempty"`
-	Title              string `json:"title,omitempty"`
-	UpdateIntervalSecs int    `json:"updateIntervalSecs,omitempty"`
-	LastRefreshUnix    int64  `json:"lastRefreshUnix,omitempty"`
-	Quota              Quota  `json:"quota"`
+// DailyTrafficPoint represents one UTC day of upload/download bytes.
+type DailyTrafficPoint struct {
+	Day           string `json:"day"`
+	UploadBytes   int64  `json:"uploadBytes"`
+	DownloadBytes int64  `json:"downloadBytes"`
 }
 
-// Quota represents parsed subscription-userinfo metrics (UTC monthly period).
+// AccountInfo holds non-secret account metadata returned by cdn.asumi.xyz.
+type AccountInfo struct {
+	Bound              bool                `json:"bound"`
+	Code               string              `json:"code,omitempty"`
+	ExpiresAt          string              `json:"expiresAt,omitempty"`
+	BaseURL            string              `json:"baseUrl,omitempty"`
+	Title              string              `json:"title,omitempty"`
+	ConfigETag         string              `json:"configEtag,omitempty"`
+	UpdateIntervalSecs int                 `json:"updateIntervalSecs,omitempty"`
+	LastRefreshUnix    int64               `json:"lastRefreshUnix,omitempty"`
+	Quota              Quota               `json:"quota"`
+	DailyTraffic       []DailyTrafficPoint `json:"dailyTraffic"`
+}
+
+// Quota represents parsed UTC monthly usage / soft quota / expiry.
 type Quota struct {
 	UploadBytes   int64 `json:"uploadBytes"`
 	DownloadBytes int64 `json:"downloadBytes"`
@@ -91,10 +102,17 @@ type Quota struct {
 	ExpireUnix    int64 `json:"expireUnix"` // 0 = no expiry
 }
 
-// NodeItem describes a single proxy node.
+// NodeItem describes a single structured proxy line.
 type NodeItem struct {
-	Name    string `json:"name"`
-	DelayMs int    `json:"delayMs,omitempty"` // 0 = untested, -1 = unreachable
+	Name       string `json:"name"`
+	Title      string `json:"title,omitempty"`
+	Subtitle   string `json:"subtitle,omitempty"`
+	Region     string `json:"region,omitempty"`
+	RegionFlag string `json:"regionFlag,omitempty"`
+	Tier       string `json:"tier,omitempty"` // direct | residential | cdn
+	Protocol   string `json:"protocol,omitempty"`
+	Encrypted  bool   `json:"encrypted,omitempty"`
+	DelayMs    int    `json:"delayMs,omitempty"` // 0 = untested, -1 = unreachable
 }
 
 // NodeGroup groups catalog nodes for the minimal main screen.
@@ -140,7 +158,7 @@ type StateSnapshot struct {
 // --- Request parameter structs ---
 
 type BindAccountParams struct {
-	Input string `json:"input"` // /sub/<token>, alias URL, asumi://bind?..., or raw token
+	Input string `json:"input"` // chaka://auth?token=..., /sub/<token>, or raw access pass
 }
 
 type SetModeParams struct {

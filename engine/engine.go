@@ -89,12 +89,17 @@ func (s *StubKernel) LastYAML() []byte {
 }
 
 type persistedAccount struct {
-	BaseURL            string   `json:"baseUrl,omitempty"`
-	Token              string   `json:"token,omitempty"`
-	Title              string   `json:"title,omitempty"`
-	UpdateIntervalSecs int      `json:"updateIntervalSecs,omitempty"`
-	LastRefreshUnix    int64    `json:"lastRefreshUnix,omitempty"`
-	Quota              v1.Quota `json:"quota"`
+	BaseURL            string                 `json:"baseUrl,omitempty"`
+	Token              string                 `json:"token,omitempty"`
+	Code               string                 `json:"code,omitempty"`
+	ExpiresAt          string                 `json:"expiresAt,omitempty"`
+	Title              string                 `json:"title,omitempty"`
+	ConfigETag         string                 `json:"configEtag,omitempty"`
+	UpdateIntervalSecs int                    `json:"updateIntervalSecs,omitempty"`
+	LastRefreshUnix    int64                  `json:"lastRefreshUnix,omitempty"`
+	Quota              v1.Quota               `json:"quota"`
+	DailyTraffic       []v1.DailyTrafficPoint `json:"dailyTraffic,omitempty"`
+	Groups             []v1.NodeGroup         `json:"groups,omitempty"`
 }
 
 // Controller is the single state machine driving desktop IPC and mobile FFI.
@@ -182,14 +187,19 @@ func (c *Controller) loadPersisted() {
 	}
 	if raw, err := os.ReadFile(c.accountPath()); err == nil {
 		_ = json.Unmarshal(raw, &c.account)
+		if len(c.account.Groups) > 0 {
+			c.groups = c.account.Groups
+		}
 	}
 	if raw, err := os.ReadFile(c.baseYAMLPath()); err == nil && len(raw) > 0 {
 		c.baseYAML = raw
-		if groups, err := sub.GroupNodes(raw); err == nil {
-			c.groups = groups
-			if c.selectedNode == "" && len(groups) > 0 && len(groups[0].Nodes) > 0 {
-				c.selectedNode = groups[0].Nodes[0].Name
+		if len(c.groups) == 0 {
+			if groups, err := sub.GroupNodes(raw); err == nil {
+				c.groups = groups
 			}
+		}
+		if c.selectedNode == "" && len(c.groups) > 0 && len(c.groups[0].Nodes) > 0 {
+			c.selectedNode = c.groups[0].Nodes[0].Name
 		}
 	}
 }
@@ -257,6 +267,10 @@ func (c *Controller) snapshotLocked() v1.StateSnapshot {
 	if tailnets == nil {
 		tailnets = []v1.TailnetProfile{}
 	}
+	daily := c.account.DailyTraffic
+	if daily == nil {
+		daily = []v1.DailyTrafficPoint{}
+	}
 	return v1.StateSnapshot{
 		Connected:    c.connected,
 		TrayState:    tray,
@@ -265,11 +279,15 @@ func (c *Controller) snapshotLocked() v1.StateSnapshot {
 		SelectedNode: c.selectedNode,
 		Account: v1.AccountInfo{
 			Bound:              c.account.Token != "",
+			Code:               c.account.Code,
+			ExpiresAt:          c.account.ExpiresAt,
 			BaseURL:            c.account.BaseURL,
 			Title:              c.account.Title,
+			ConfigETag:         c.account.ConfigETag,
 			UpdateIntervalSecs: c.account.UpdateIntervalSecs,
 			LastRefreshUnix:    c.account.LastRefreshUnix,
 			Quota:              c.account.Quota,
+			DailyTraffic:       daily,
 		},
 		Groups:          groups,
 		Tailnets:        tailnets,
@@ -292,35 +310,86 @@ func (c *Controller) compileLocked() ([]byte, error) {
 	})
 }
 
-// BindAccount parses input, fetches the subscription, persists metadata, and reloads if active.
+// BindAccount signs in natively via /chaka/bootstrap + /chaka/config (ETag/304),
+// falling back cleanly to /asumi.yaml on older panels.
 func (c *Controller) BindAccount(ctx context.Context, input string) (v1.StateSnapshot, error) {
 	parsed, err := sub.ParseSubURL(input)
 	if err != nil {
 		return c.Snapshot(), err
 	}
-	res, err := c.subClient.Fetch(ctx, parsed)
-	if err != nil {
-		return c.Snapshot(), err
+
+	c.mu.Lock()
+	prevETag := ""
+	if c.account.Token == parsed.Token && len(c.baseYAML) > 0 {
+		prevETag = c.account.ConfigETag
+	}
+	c.mu.Unlock()
+
+	var nextAccount persistedAccount
+	var nextYAML []byte
+	var nextGroups []v1.NodeGroup
+	yamlChanged := false
+
+	boot, bootErr := c.subClient.FetchBootstrap(ctx, parsed)
+	if bootErr == nil {
+		cfgRes, err := c.subClient.FetchConfig(ctx, parsed, prevETag)
+		if err != nil {
+			return c.Snapshot(), err
+		}
+		nextGroups = boot.Groups
+		etag := boot.ConfigETag
+		if cfgRes.ETag != "" {
+			etag = cfgRes.ETag
+		}
+		nextAccount = persistedAccount{
+			BaseURL:            parsed.BaseURL,
+			Token:              parsed.Token,
+			Code:               boot.Code,
+			ExpiresAt:          boot.ExpiresAt,
+			Title:              "asumi",
+			ConfigETag:         etag,
+			UpdateIntervalSecs: boot.UpdateIntervalSecs,
+			LastRefreshUnix:    boot.FetchedAtUnix,
+			Quota:              boot.Quota,
+			DailyTraffic:       boot.DailyTraffic,
+			Groups:             boot.Groups,
+		}
+		if !cfgRes.NotModified && len(cfgRes.BaseYAML) > 0 {
+			nextYAML = cfgRes.BaseYAML
+			yamlChanged = true
+		}
+	} else {
+		res, err := c.subClient.Fetch(ctx, parsed)
+		if err != nil {
+			return c.Snapshot(), err
+		}
+		nextGroups = res.Groups
+		nextYAML = res.BaseYAML
+		yamlChanged = true
+		nextAccount = persistedAccount{
+			BaseURL:            parsed.BaseURL,
+			Token:              parsed.Token,
+			Title:              res.Title,
+			UpdateIntervalSecs: res.UpdateIntervalSecs,
+			LastRefreshUnix:    res.FetchedAtUnix,
+			Quota:              res.Quota,
+			Groups:             res.Groups,
+		}
 	}
 
 	c.mu.Lock()
-	c.account = persistedAccount{
-		BaseURL:            parsed.BaseURL,
-		Token:              parsed.Token,
-		Title:              res.Title,
-		UpdateIntervalSecs: res.UpdateIntervalSecs,
-		LastRefreshUnix:    res.FetchedAtUnix,
-		Quota:              res.Quota,
+	c.account = nextAccount
+	if yamlChanged {
+		c.baseYAML = nextYAML
 	}
-	c.baseYAML = res.BaseYAML
-	c.groups = res.Groups
+	c.groups = nextGroups
 	c.lastError = ""
-	if c.selectedNode == "" && len(res.Groups) > 0 && len(res.Groups[0].Nodes) > 0 {
-		c.selectedNode = res.Groups[0].Nodes[0].Name
+	if c.selectedNode == "" && len(nextGroups) > 0 && len(nextGroups[0].Nodes) > 0 {
+		c.selectedNode = nextGroups[0].Nodes[0].Name
 	}
 	c.savePersistedLocked()
 	var reloadErr error
-	if c.connected {
+	if c.connected && yamlChanged {
 		if cfg, err := c.compileLocked(); err == nil {
 			reloadErr = c.kernel.Reload(cfg)
 		} else {
