@@ -1,6 +1,6 @@
 # chaka-core
 
-Shared Go core, protocol contract (`protocol/v1`), brand assets (`brand/`), and release artifacts for **Chaka** — a "Less is More" proxy client built around the `mihomo` kernel with native multi-tailnet switching and first-class `cdn.asumi.xyz` integration.
+Shared Go core, protocol contract (`protocol/v1`), brand assets (`brand/` — **V2-2d · Obsidian Indigo**), and release artifacts for **Chaka** — a "Less is More" proxy client built around the embedded **`MetaCubeX/mihomo` `v1.19.36`** kernel with native multi-tailnet switching and first-class `cdn.asumi.xyz` integration.
 
 ## Repository Role (Single Source of Truth)
 
@@ -14,22 +14,24 @@ All 5 native client repositories consume `chaka-core`:
 | `chaka-android` | Android | Kotlin + Jetpack Compose + `VpnService` | `gomobile` `.aar` (`mobile/`) |
 | `chaka-ios` | iOS (reserved) | SwiftUI + `NEPacketTunnelProvider` | `gomobile` `.xcframework` (`mobile/`, 50 MB Jetsam budget) |
 
-## M0 Packages
+## Packages
 
 - `protocol/v1` — Versioned JSON-RPC v1 schema and Go types.
 - `sub/` — `cdn.asumi.xyz` subscription parser, `subscription-userinfo` quota parser, node grouping, and `/diag/ping` client.
 - `overlay/` — Deterministic `asumi.yaml` runtime overlay compiler (switches between system `tailscaled` bypass and embedded `tsnet` + `ts://` MagicDNS).
 - `tailscale/` — Mutually exclusive single-active Tailnet manager (`EmbeddedDriver` + desktop `SystemDriver`).
-- `engine/` — Unified state controller and `Kernel` interface (ready to embed `MetaCubeX/mihomo` v1.19.36+).
+- `engine/` — Unified state controller + live `MihomoKernel` (`v1.19.36`, `-tags with_gvisor` required for gVisor TUN and native `type: tailscale`).
 - `ipc/` — Line-delimited JSON-RPC v1 server over Unix domain socket.
-- `cmd/chaka-daemon/` — Local daemon entrypoint for macOS / Linux / Windows.
+- `cmd/chaka-daemon/` — Local daemon entrypoint (defaults to live `mihomo`; pass `--stub` for UI/IPC testing without network changes).
 - `mobile/` — `gomobile`-compatible FFI entrypoint with iOS memory guards (`debug.SetMemoryLimit`, `debug.SetGCPercent`).
-- `brand/` — Canonical Chakana SVGs, design tokens, and icon concepts.
+- `brand/` — Official V2-2d Chakana masters, rounded 3-state tray SVGs, tokens, and `export_assets.py`.
 
 ## Build & Test
 
+> `-tags with_gvisor` is required to enable `mihomo` gVisor TUN and native `type: tailscale` + `ts://` MagicDNS.
+
 ```bash
-go test -v ./...
-go build ./...
-go build -o bin/chaka-daemon ./cmd/chaka-daemon
+make test          # go test -tags with_gvisor -v ./...
+make build         # CGO_ENABLED=0 go build -tags with_gvisor -trimpath -o bin/chaka-daemon ./cmd/chaka-daemon
+make export-brand  # regenerate rounded tray SVGs and export icons to all 5 client repos
 ```

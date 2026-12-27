@@ -40,15 +40,24 @@ func ConfigureMobileMemory(limitMB int64) {
 	debug.SetGCPercent(10)
 }
 
-// Init initializes the shared controller inside the host-provided container directory
-// (Android app filesDir or iOS App Group container path).
+// Init initializes the shared controller and live mihomo kernel inside the
+// host-provided container directory (Android filesDir or iOS App Group container).
 func Init(dataDir string, memoryLimitMB int64) error {
 	if memoryLimitMB > 0 {
 		ConfigureMobileMemory(memoryLimitMB)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	c, err := engine.NewController(engine.Options{DataDir: dataDir})
+
+	// Use dataDir as mihomo home so isolated tailnets/<id> state-dirs satisfy mihomo's subpath check.
+	kernel, err := engine.NewMihomoKernel(dataDir)
+	if err != nil {
+		return err
+	}
+	c, err := engine.NewController(engine.Options{
+		DataDir: dataDir,
+		Kernel:  kernel,
+	})
 	if err != nil {
 		return err
 	}

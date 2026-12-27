@@ -1,7 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
-  <!-- Chaka geometric master app icon (obsidian + warm ivory, 2-step D4 Chakana) -->
-  <rect width="1024" height="1024" rx="224" fill="#111316"/>
-  <g transform="translate(176,176) scale(28)">
-    <path fill="#F4F2EC" fill-rule="evenodd" d="M8 2H16V5H19V8H22V16H19V19H16V22H8V19H5V16H2V8H5V5H8Z M9 9H15V15H9Z"/>
-  </g>
-</svg>
