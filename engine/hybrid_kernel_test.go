@@ -100,7 +100,11 @@ func (m *mockHelperServer) handle(conn net.Conn) {
 
 func shortTempDir(t *testing.T) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "ck-*")
+	base := "/tmp"
+	if _, err := os.Stat(base); err != nil {
+		base = ""
+	}
+	dir, err := os.MkdirTemp(base, "ck-*")
 	if err != nil {
 		t.Fatalf("mkdirtemp: %v", err)
 	}

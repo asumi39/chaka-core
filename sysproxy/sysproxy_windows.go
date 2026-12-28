@@ -91,7 +91,7 @@ func (w *WindowsManager) Disable() error {
 	enabled, _, _ := k.GetIntegerValue("ProxyEnable")
 	server, _, _ := k.GetStringValue("ProxyServer")
 	// Clear only when our own proxy entry is active so unrelated ports are untouched.
-	if enabled == 1 && (w.touched || strings.EqualFold(strings.TrimSpace(server), wantServer)) {
+	if enabled == 1 && isMatchingProxyServer(server, wantServer) {
 		if err := k.SetDWordValue("ProxyEnable", 0); err != nil {
 			return fmt.Errorf("sysproxy: clear ProxyEnable: %w", err)
 		}
@@ -99,6 +99,10 @@ func (w *WindowsManager) Disable() error {
 	}
 	w.touched = false
 	return nil
+}
+
+func isMatchingProxyServer(current, want string) bool {
+	return strings.EqualFold(strings.TrimSpace(current), strings.TrimSpace(want))
 }
 
 func (w *WindowsManager) DisableServices(_ []string) error {

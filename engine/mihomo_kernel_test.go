@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -145,7 +146,11 @@ rules:
 }
 
 func TestGlobalModeRoutesThroughSelectedProxyNotDirect(t *testing.T) {
-	dataDir := t.TempDir()
+	dataDir, err := os.MkdirTemp("", "ck-mihomo-*")
+	if err != nil {
+		t.Fatalf("mkdirtemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dataDir) })
 	mk, err := NewMihomoKernel(dataDir)
 	if err != nil {
 		t.Fatalf("NewMihomoKernel failed: %v", err)
