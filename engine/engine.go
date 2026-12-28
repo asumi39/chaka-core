@@ -162,6 +162,7 @@ type persistedAccount struct {
 type Controller struct {
 	mu             sync.Mutex
 	dataDir        string
+	ownerUID       int
 	subClient      *sub.Client
 	tsMgr          *tailscale.Manager
 	kernel         Kernel
@@ -183,6 +184,7 @@ type Controller struct {
 // Options configures a new Controller instance.
 type Options struct {
 	DataDir        string
+	OwnerUID       int // non-root UID owning files under DataDir when running as root
 	Kernel         Kernel
 	SysProxy       sysproxy.Manager
 	MixedPort      int
@@ -198,6 +200,7 @@ func NewController(opts Options) (*Controller, error) {
 		if err := os.MkdirAll(opts.DataDir, 0o700); err != nil {
 			return nil, fmt.Errorf("engine: mkdir dataDir: %w", err)
 		}
+		chownTreeIfRoot(opts.DataDir, opts.OwnerUID)
 	}
 	if opts.Kernel == nil {
 		opts.Kernel = NewStubKernel()
@@ -215,8 +218,10 @@ func NewController(opts Options) (*Controller, error) {
 	if err != nil {
 		return nil, err
 	}
+	tsMgr.SetOwnerUID(opts.OwnerUID)
 	c := &Controller{
 		dataDir:        opts.DataDir,
+		ownerUID:       opts.OwnerUID,
 		subClient:      opts.SubClient,
 		tsMgr:          tsMgr,
 		kernel:         opts.Kernel,
@@ -265,7 +270,7 @@ func (c *Controller) loadPersisted() {
 				}
 				rt.SysProxyServices = nil
 				if data, err := json.MarshalIndent(rt, "", "  "); err == nil {
-					_ = writeFileAtomic(c.runtimeStatePath(), data, 0o600)
+					_ = writeFileAtomicOwned(c.runtimeStatePath(), data, 0o600, c.ownerUID)
 				}
 			}
 		}
@@ -301,7 +306,7 @@ func (c *Controller) saveAccountLocked() {
 		return
 	}
 	if raw, err := json.MarshalIndent(c.account, "", "  "); err == nil {
-		if err := writeFileAtomic(c.accountPath(), raw, 0o600); err != nil {
+		if err := writeFileAtomicOwned(c.accountPath(), raw, 0o600, c.ownerUID); err != nil {
 			log.Printf("engine: save account.json failed: %v", err)
 		}
 	}
@@ -312,9 +317,9 @@ func (c *Controller) saveBaseYAMLLocked(prev []byte) {
 		return
 	}
 	if len(prev) > 0 {
-		_ = writeFileAtomic(c.baseYAMLBackupPath(), prev, 0o600)
+		_ = writeFileAtomicOwned(c.baseYAMLBackupPath(), prev, 0o600, c.ownerUID)
 	}
-	if err := writeFileAtomic(c.baseYAMLPath(), c.baseYAML, 0o600); err != nil {
+	if err := writeFileAtomicOwned(c.baseYAMLPath(), c.baseYAML, 0o600, c.ownerUID); err != nil {
 		log.Printf("engine: save base.yaml failed: %v", err)
 	}
 }
@@ -335,7 +340,7 @@ func (c *Controller) saveRuntimeStateLocked() {
 		SysProxyServices: dirtyServices,
 	}
 	if raw, err := json.MarshalIndent(rt, "", "  "); err == nil {
-		if err := writeFileAtomic(c.runtimeStatePath(), raw, 0o600); err != nil {
+		if err := writeFileAtomicOwned(c.runtimeStatePath(), raw, 0o600, c.ownerUID); err != nil {
 			log.Printf("engine: save runtime_state.json failed: %v", err)
 		}
 	}
@@ -881,6 +886,7 @@ func (c *Controller) Disconnect() v1.StateSnapshot {
 	c.connected = false
 	_ = c.syncSysProxyLocked()
 	c.saveRuntimeStateLocked()
+	chownTreeIfRoot(c.dataDir, c.ownerUID)
 	snap := c.snapshotLocked()
 	c.mu.Unlock()
 	c.notify(snap)

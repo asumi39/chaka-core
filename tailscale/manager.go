@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -46,6 +47,7 @@ type loginSession struct {
 type Manager struct {
 	mu       sync.Mutex
 	dataDir  string
+	ownerUID int
 	profiles []persistedProfile
 	activeID string
 	system   *SystemDriver
@@ -59,10 +61,11 @@ func NewManager(dataDir string, sys *SystemDriver) (*Manager, error) {
 		sys = NewSystemDriver(nil)
 	}
 	m := &Manager{
-		dataDir: dataDir,
-		system:  sys,
-		driver:  defaultLoginDriver(),
-		logins:  map[string]*loginSession{},
+		dataDir:  dataDir,
+		ownerUID: -1,
+		system:   sys,
+		driver:   defaultLoginDriver(),
+		logins:   map[string]*loginSession{},
 	}
 	if dataDir != "" {
 		if err := os.MkdirAll(filepath.Join(dataDir, "tailnets"), 0o700); err != nil {
@@ -84,6 +87,38 @@ func (m *Manager) stateDir(id string) string {
 		return ""
 	}
 	return filepath.Join(m.dataDir, "tailnets", id)
+}
+
+// SetOwnerUID sets the non-root UID that should own persisted files/state dirs
+// when the daemon runs as root in privileged LaunchDaemon mode.
+func (m *Manager) SetOwnerUID(uid int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if uid > 0 {
+		m.ownerUID = uid
+	} else {
+		m.ownerUID = -1
+	}
+}
+
+func (m *Manager) chownIfRootLocked(path string) {
+	if m.ownerUID <= 0 || os.Geteuid() != 0 {
+		return
+	}
+	_ = os.Chown(path, m.ownerUID, -1)
+}
+
+func (m *Manager) chownTreeIfRootLocked(root string) {
+	if root == "" || m.ownerUID <= 0 || os.Geteuid() != 0 {
+		return
+	}
+	_ = filepath.WalkDir(root, func(p string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		_ = os.Chown(p, m.ownerUID, -1)
+		return nil
+	})
 }
 
 // SetLoginDriver overrides the interactive OAuth login driver (used by tests).
@@ -181,6 +216,7 @@ func (m *Manager) saveLocked() error {
 		_ = tmp.Close()
 		return err
 	}
+	m.chownIfRootLocked(tmpPath)
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		return err
@@ -225,6 +261,7 @@ func (m *Manager) AddEmbedded(p v1.AddEmbeddedTailnetParams) (v1.TailnetProfile,
 		if err := os.MkdirAll(m.stateDir(id), 0o700); err != nil {
 			return v1.TailnetProfile{}, fmt.Errorf("tailscale: create state dir: %w", err)
 		}
+		m.chownIfRootLocked(m.stateDir(id))
 	}
 	m.profiles = append(m.profiles, rec)
 	if err := m.saveLocked(); err != nil {
@@ -279,6 +316,7 @@ func (m *Manager) StartOAuthLogin(
 			m.mu.Unlock()
 			return v1.TailnetProfile{}, fmt.Errorf("tailscale: create state dir: %w", err)
 		}
+		m.chownIfRootLocked(stateDir)
 	}
 	m.profiles = append(m.profiles, rec)
 	if err := m.saveLocked(); err != nil {
@@ -352,6 +390,7 @@ func (m *Manager) StartOAuthLogin(
 				if cur, ok := m.logins[id]; ok && cur == sess {
 					delete(m.logins, id)
 				}
+				m.chownTreeIfRootLocked(stateDir)
 				_ = m.saveLocked()
 			}
 			m.mu.Unlock()

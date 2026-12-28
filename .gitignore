@@ -2,7 +2,7 @@
 bin/
 dist/
 build/
-chaka-daemon
+/chaka-daemon
 *.aar
 *.xcframework/
 *.framework/
