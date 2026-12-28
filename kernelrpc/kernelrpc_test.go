@@ -11,18 +11,18 @@ import (
 )
 
 type fakeKernel struct {
-	mu           sync.Mutex
-	lastYAML     string
-	lastMode     string
-	selected     map[string]string
-	closed       int
-	flushed      int
-	validateErr  error
-	delayVal     int
-	delayErr     error
-	stopCount    int
-	startCount   int
-	reloadCount  int
+	mu          sync.Mutex
+	lastYAML    string
+	lastMode    string
+	selected    map[string]string
+	closed      int
+	flushed     int
+	validateErr error
+	delayVal    int
+	delayErr    error
+	stopCount   int
+	startCount  int
+	reloadCount int
 }
 
 func newFakeKernel() *fakeKernel {

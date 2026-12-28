@@ -76,7 +76,7 @@ func (s *Server) Dispatch(raw []byte) (resp Response) {
 			MihomoVersion:   s.mihomoVersion,
 			CoreVersion:     s.coreVersion,
 			BinarySHA256:    ExecutableSHA256(),
-			Privileged:      os.Geteuid() == 0,
+			Privileged:      IsPrivileged(),
 			Running:         running,
 			PID:             os.Getpid(),
 		})
@@ -166,33 +166,15 @@ func (s *Server) Dispatch(raw []byte) (resp Response) {
 	}
 }
 
-// ListenUnixWithOwner serves kernelrpc over socketPath until ctx is canceled.
+// ListenUnixWithOwner serves kernelrpc over socketPath (Unix socket or Windows Named Pipe) until ctx is canceled.
 func (s *Server) ListenUnixWithOwner(ctx context.Context, socketPath string, socketUID int) error {
-	if err := os.MkdirAll(filepath.Dir(socketPath), 0o755); err != nil {
-		return fmt.Errorf("kernelrpc: mkdir socket dir: %w", err)
-	}
-
-	if conn, err := net.DialTimeout("unix", socketPath, 250*time.Millisecond); err == nil {
-		_ = conn.Close()
-		return fmt.Errorf("kernelrpc: another kernel helper is already running on %s", socketPath)
-	}
-
-	_ = os.Remove(socketPath)
-	ln, err := net.Listen("unix", socketPath)
+	ln, cleanup, err := listenSocket(socketPath, socketUID)
 	if err != nil {
-		return fmt.Errorf("kernelrpc: listen unix %s: %w", socketPath, err)
+		return err
 	}
-	if socketUID >= 0 && os.Geteuid() == 0 {
-		if err := os.Chown(socketPath, socketUID, -1); err != nil {
-			_ = ln.Close()
-			_ = os.Remove(socketPath)
-			return fmt.Errorf("kernelrpc: chown socket %s to uid %d: %w", socketPath, socketUID, err)
-		}
-	}
-	_ = os.Chmod(socketPath, 0o600)
 	defer func() {
 		_ = ln.Close()
-		_ = os.Remove(socketPath)
+		cleanup()
 		s.mu.Lock()
 		wasRunning := s.running
 		s.running = false

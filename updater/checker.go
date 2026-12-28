@@ -344,7 +344,7 @@ func pickGitHubAsset(assets []struct {
 	case "darwin":
 		prefs = []string{".zip", ".dmg", ".tar.gz"}
 	case "windows":
-		prefs = []string{".msi", ".exe", ".zip"}
+		prefs = []string{".zip", ".exe", ".msi"}
 	default:
 		prefs = []string{".tar.gz", ".appimage", ".deb", ".zip"}
 	}

@@ -8,7 +8,6 @@ import (
 	"log"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 
 	"github.com/asumi39/chaka-core/engine"
@@ -18,39 +17,56 @@ import (
 )
 
 func main() {
-	home, _ := os.UserHomeDir()
-	defaultData := filepath.Join(home, ".local", "share", "chaka")
-	defaultSock := filepath.Join(os.TempDir(), "chaka.sock")
-
-	socketPath := flag.String("socket", defaultSock, "Unix domain socket path for JSON-RPC v1 IPC")
+	socketPath := flag.String("socket", "", "IPC endpoint path (Unix socket or Windows Named Pipe)")
 	socketUID := flag.Int("socket-uid", -1, "Optional UID to own the Unix socket (for root LaunchDaemon mode)")
-	dataDir := flag.String("data-dir", defaultData, "Directory storing account metadata, mihomo cache, and isolated tsnet states")
+	dataDir := flag.String("data-dir", "", "Directory storing account metadata, mihomo cache, and isolated tsnet states")
 	controllerAddr := flag.String("controller", "127.0.0.1:19090", "mihomo external-controller listen address")
 	useStub := flag.Bool("stub", false, "Run with in-memory stub kernel (for UI/IPC dev without network changes)")
 	noSysProxy := flag.Bool("no-sysproxy", false, "Disable automatic OS system proxy updates")
 	kernelHelper := flag.Bool("kernel-helper", false, "Run strictly as the privileged TUN kernel RPC helper")
-	kernelHelperSocket := flag.String("kernel-helper-socket", "", "Unix socket path of the decoupled privileged kernel helper")
-	legacySocket := flag.String("legacy-socket", "", "Optional legacy monolithic daemon socket path for migration detection")
+	kernelHelperSocket := flag.String("kernel-helper-socket", "", "IPC endpoint of the decoupled privileged kernel helper")
+	legacySocket := flag.String("legacy-socket", "", "Optional legacy monolithic daemon endpoint for migration detection")
 	flag.Parse()
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	defData, defSock := defaultPaths(*kernelHelper)
+	if *dataDir == "" {
+		*dataDir = defData
+	}
+	if *socketPath == "" {
+		*socketPath = defSock
+	}
 
 	if *kernelHelper {
-		mk, err := engine.NewMihomoKernel(*dataDir)
-		if err != nil {
-			log.Fatalf("chaka-kernel-helper mihomo init failed: %v", err)
+		runHelper := func(ctx context.Context) error {
+			mk, err := engine.NewMihomoKernel(*dataDir)
+			if err != nil {
+				return err
+			}
+			ksrv := kernelrpc.NewServer(mk, engine.MihomoVersion, engine.CoreVersion, *dataDir, *socketUID)
+			log.Printf("chaka-kernel-helper %s (kernelrpc %s, mihomo=%s, privileged=%v) listening on %s",
+				engine.CoreVersion, kernelrpc.ProtocolVersion, engine.MihomoVersion, kernelrpc.IsPrivileged(), *socketPath)
+			err = ksrv.ListenUnixWithOwner(ctx, *socketPath, *socketUID)
+			log.Printf("chaka-kernel-helper shutdown complete")
+			return err
 		}
-		ksrv := kernelrpc.NewServer(mk, engine.MihomoVersion, engine.CoreVersion, *dataDir, *socketUID)
-		log.Printf("chaka-kernel-helper %s (kernelrpc %s, mihomo=%s, privileged=%v) listening on %s",
-			engine.CoreVersion, kernelrpc.ProtocolVersion, engine.MihomoVersion, os.Geteuid() == 0, *socketPath)
-		err = ksrv.ListenUnixWithOwner(ctx, *socketPath, *socketUID)
-		log.Printf("chaka-kernel-helper shutdown complete")
-		if err != nil {
+
+		if handled, err := runMaybeWindowsService("ChakaKernelHelper", runHelper); handled {
+			if err != nil {
+				log.Fatalf("chaka-kernel-helper service error: %v", err)
+			}
+			return
+		}
+
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := runHelper(ctx); err != nil {
 			log.Fatalf("chaka-kernel-helper server error: %v", err)
 		}
 		return
 	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	var kernel engine.Kernel
 	var sp sysproxy.Manager = sysproxy.NoopManager{}

@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"net"
 	"sync"
 	"time"
 
@@ -143,15 +142,12 @@ func (h *HybridKernel) probeHelperStatus() *v1.HelperInfo {
 		}
 	}
 
-	if h.legacySocketPath != "" {
-		if conn, err := net.DialTimeout("unix", h.legacySocketPath, 200*time.Millisecond); err == nil {
-			_ = conn.Close()
-			status.Status = v1.HelperLegacy
-			status.Installed = true
-			status.UpToDate = false
-			status.LegacyDetected = true
-			return status
-		}
+	if h.legacySocketPath != "" && kernelrpc.ProbeAddress(h.legacySocketPath, 200*time.Millisecond) {
+		status.Status = v1.HelperLegacy
+		status.Installed = true
+		status.UpToDate = false
+		status.LegacyDetected = true
+		return status
 	}
 
 	return status

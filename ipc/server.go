@@ -8,8 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/asumi39/chaka-core/engine"
@@ -230,35 +228,16 @@ func (s *Server) ListenUnix(ctx context.Context, socketPath string) error {
 	return s.ListenUnixWithOwner(ctx, socketPath, -1)
 }
 
-// ListenUnixWithOwner serves JSON-RPC v1 connections, guards against clobbering
-// an already-active daemon socket, and optionally chowns the socket to socketUID.
+// ListenUnixWithOwner serves JSON-RPC v1 connections (Unix socket or Windows Named Pipe),
+// guards against clobbering an already-active daemon endpoint, and optionally chowns on Unix.
 func (s *Server) ListenUnixWithOwner(ctx context.Context, socketPath string, socketUID int) error {
-	if err := os.MkdirAll(filepath.Dir(socketPath), 0o755); err != nil {
-		return fmt.Errorf("ipc: mkdir socket dir: %w", err)
-	}
-
-	// Singleton check: refuse to steal a live socket belonging to another daemon instance.
-	if conn, err := net.DialTimeout("unix", socketPath, 250*time.Millisecond); err == nil {
-		_ = conn.Close()
-		return fmt.Errorf("ipc: another chaka-daemon is already running on %s", socketPath)
-	}
-
-	_ = os.Remove(socketPath)
-	ln, err := net.Listen("unix", socketPath)
+	ln, cleanup, err := listenControlSocket(socketPath, socketUID)
 	if err != nil {
-		return fmt.Errorf("ipc: listen unix %s: %w", socketPath, err)
+		return err
 	}
-	if socketUID >= 0 {
-		if err := os.Chown(socketPath, socketUID, -1); err != nil {
-			_ = ln.Close()
-			_ = os.Remove(socketPath)
-			return fmt.Errorf("ipc: chown socket %s to uid %d: %w", socketPath, socketUID, err)
-		}
-	}
-	_ = os.Chmod(socketPath, 0o600)
 	defer func() {
 		_ = ln.Close()
-		_ = os.Remove(socketPath)
+		cleanup()
 	}()
 
 	go func() {

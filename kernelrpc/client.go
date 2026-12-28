@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"sync/atomic"
 	"time"
 )
@@ -115,8 +114,7 @@ func (c *Client) call(ctx context.Context, method string, params any, result any
 		defer cancel()
 	}
 
-	dialer := net.Dialer{Timeout: c.dialTimeout}
-	conn, err := dialer.DialContext(ctx, "unix", c.socketPath)
+	conn, err := dialSocket(ctx, c.socketPath, c.dialTimeout)
 	if err != nil {
 		return err
 	}

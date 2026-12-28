@@ -47,7 +47,7 @@ func NewMihomoKernel(homeDir string) (*MihomoKernel, error) {
 }
 
 func (m *MihomoKernel) Mode() string     { return "mihomo/" + MihomoVersion }
-func (m *MihomoKernel) Privileged() bool { return os.Geteuid() == 0 }
+func (m *MihomoKernel) Privileged() bool { return kernelrpc.IsPrivileged() }
 
 // Validate parses and validates cfgYAML without modifying the running kernel.
 func (m *MihomoKernel) Validate(cfgYAML []byte) (err error) {
