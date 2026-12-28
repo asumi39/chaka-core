@@ -92,6 +92,9 @@ type AccountInfo struct {
 	Code               string              `json:"code,omitempty"`
 	ExpiresAt          string              `json:"expiresAt,omitempty"`
 	BaseURL            string              `json:"baseUrl,omitempty"`
+	Service            string              `json:"service,omitempty"`
+	PortalURL          string              `json:"portalUrl,omitempty"`
+	DelayTestURL       string              `json:"delayTestUrl,omitempty"`
 	Title              string              `json:"title,omitempty"`
 	ConfigETag         string              `json:"configEtag,omitempty"`
 	UpdateIntervalSecs int                 `json:"updateIntervalSecs,omitempty"`

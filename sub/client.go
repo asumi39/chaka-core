@@ -40,9 +40,11 @@ var (
 
 // ParsedSubscription identifies a normalized Chaka server origin and access token.
 type ParsedSubscription struct {
-	BaseURL string
-	Token   string
-	URL     string
+	BaseURL     string
+	Token       string
+	URL         string
+	ConfigURL   string
+	DiagPingURL string
 }
 
 // ClientUpdateMeta holds optional client update metadata advertised by /chaka/bootstrap.
@@ -57,13 +59,19 @@ type ClientUpdateMeta struct {
 
 // BootstrapResult holds structured metadata from GET /sub/<token>/chaka/bootstrap.
 type BootstrapResult struct {
+	Brand              string
+	Service            string
 	Code               string
 	ExpiresAt          string
 	Quota              v1.Quota
 	DailyTraffic       []v1.DailyTrafficPoint
 	Groups             []v1.NodeGroup
+	ConfigURL          string
 	ConfigETag         string
 	UpdateIntervalSecs int
+	DiagPingURL        string
+	DelayTestURL       string
+	PortalURL          string
 	FetchedAtUnix      int64
 	APIBase            string
 	FallbackBases      []string
@@ -386,6 +394,8 @@ func (c *Client) FetchBootstrapWithProxy(ctx context.Context, sub ParsedSubscrip
 	}
 
 	var payload struct {
+		Brand         string   `json:"brand"`
+		Service       string   `json:"service"`
 		APIBase       string   `json:"api_base"`
 		FallbackBases []string `json:"fallback_bases"`
 		User          struct {
@@ -414,9 +424,14 @@ func (c *Client) FetchBootstrapWithProxy(ctx context.Context, sub ParsedSubscrip
 			Encrypted  bool   `json:"encrypted"`
 		} `json:"nodes"`
 		Config struct {
+			URL                string `json:"url"`
 			ETag               string `json:"etag"`
 			UpdateIntervalSecs int    `json:"update_interval_secs"`
 		} `json:"config"`
+		Diag struct {
+			PingURL      string `json:"ping_url"`
+			DelayTestURL string `json:"delay_test_url"`
+		} `json:"diag"`
 		Client struct {
 			UpdateFeedURL          string   `json:"update_feed_url"`
 			UpdateFallbackFeedURLs []string `json:"update_fallback_feed_urls"`
@@ -424,7 +439,27 @@ func (c *Client) FetchBootstrapWithProxy(ctx context.Context, sub ParsedSubscrip
 			MinVersion             string   `json:"min_version"`
 			DownloadURL            string   `json:"download_url"`
 			NotesURL               string   `json:"notes_url"`
+			PortalURL              string   `json:"portal_url"`
 		} `json:"client"`
+		Runtime struct {
+			Brand              string   `json:"brand"`
+			Service            string   `json:"service"`
+			APIBase            string   `json:"api_base"`
+			FallbackBases      []string `json:"fallback_bases"`
+			ConfigURL          string   `json:"config_url"`
+			UpdateIntervalSecs int      `json:"update_interval_secs"`
+			DiagPingURL        string   `json:"diag_ping_url"`
+			DelayTestURL       string   `json:"delay_test_url"`
+			PortalURL          string   `json:"portal_url"`
+			Update             struct {
+				FeedURL          string   `json:"feed_url"`
+				FallbackFeedURLs []string `json:"fallback_feed_urls"`
+				LatestVersion    string   `json:"latest_version"`
+				MinVersion       string   `json:"min_version"`
+				DownloadURL      string   `json:"download_url"`
+				NotesURL         string   `json:"notes_url"`
+			} `json:"update"`
+		} `json:"runtime"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 		return BootstrapResult{}, fmt.Errorf("decode bootstrap JSON: %w", err)
@@ -453,13 +488,17 @@ func (c *Client) FetchBootstrapWithProxy(ctx context.Context, sub ParsedSubscrip
 		})
 	}
 
+	rawAPIBase := strings.TrimSpace(payload.Runtime.APIBase)
+	if rawAPIBase == "" {
+		rawAPIBase = payload.APIBase
+	}
 	apiBase := ""
-	if norm, ok := NormalizeMigrationBaseURL(payload.APIBase, effective); ok {
+	if norm, ok := NormalizeMigrationBaseURL(rawAPIBase, effective); ok {
 		apiBase = norm
 	}
 	seenFB := map[string]struct{}{}
-	fallbacks := make([]string, 0, len(payload.FallbackBases))
-	for _, rawFB := range payload.FallbackBases {
+	fallbacks := make([]string, 0, len(payload.FallbackBases)+len(payload.Runtime.FallbackBases))
+	for _, rawFB := range append(append([]string(nil), payload.Runtime.FallbackBases...), payload.FallbackBases...) {
 		if norm, ok := NormalizeMigrationBaseURL(rawFB, effective); ok {
 			key := strings.ToLower(norm)
 			if _, exists := seenFB[key]; !exists {
@@ -469,21 +508,54 @@ func (c *Client) FetchBootstrapWithProxy(ctx context.Context, sub ParsedSubscrip
 		}
 	}
 
-	clientMeta := ClientUpdateMeta{
-		LatestVersion: strings.TrimSpace(payload.Client.LatestVersion),
-		MinVersion:    strings.TrimSpace(payload.Client.MinVersion),
+	firstNonEmpty := func(vals ...string) string {
+		for _, v := range vals {
+			if t := strings.TrimSpace(v); t != "" {
+				return t
+			}
+		}
+		return ""
 	}
-	if u, ok := sanitizeFullHTTPSURL(payload.Client.UpdateFeedURL, effective); ok {
+
+	brand := firstNonEmpty(payload.Runtime.Brand, payload.Brand, "Chaka")
+	service := firstNonEmpty(payload.Runtime.Service, payload.Service)
+	intervalSecs := payload.Runtime.UpdateIntervalSecs
+	if intervalSecs <= 0 {
+		intervalSecs = payload.Config.UpdateIntervalSecs
+	}
+
+	configURL := ""
+	if u, ok := sanitizeFullHTTPSURL(firstNonEmpty(payload.Runtime.ConfigURL, payload.Config.URL), effective); ok {
+		configURL = u
+	}
+	diagPingURL := ""
+	if u, ok := sanitizeFullHTTPSURL(firstNonEmpty(payload.Runtime.DiagPingURL, payload.Diag.PingURL), effective); ok {
+		diagPingURL = u
+	}
+	delayTestURL := ""
+	if u, ok := sanitizeFullHTTPSURL(firstNonEmpty(payload.Runtime.DelayTestURL, payload.Diag.DelayTestURL), effective); ok {
+		delayTestURL = u
+	}
+	portalURL := ""
+	if u, ok := sanitizeFullHTTPSURL(firstNonEmpty(payload.Runtime.PortalURL, payload.Client.PortalURL), effective); ok {
+		portalURL = u
+	}
+
+	clientMeta := ClientUpdateMeta{
+		LatestVersion: firstNonEmpty(payload.Runtime.Update.LatestVersion, payload.Client.LatestVersion),
+		MinVersion:    firstNonEmpty(payload.Runtime.Update.MinVersion, payload.Client.MinVersion),
+	}
+	if u, ok := sanitizeFullHTTPSURL(firstNonEmpty(payload.Runtime.Update.FeedURL, payload.Client.UpdateFeedURL), effective); ok {
 		clientMeta.FeedURL = u
 	}
-	if u, ok := sanitizeFullHTTPSURL(payload.Client.DownloadURL, effective); ok {
+	if u, ok := sanitizeFullHTTPSURL(firstNonEmpty(payload.Runtime.Update.DownloadURL, payload.Client.DownloadURL), effective); ok {
 		clientMeta.DownloadURL = u
 	}
-	if u, ok := sanitizeFullHTTPSURL(payload.Client.NotesURL, effective); ok {
+	if u, ok := sanitizeFullHTTPSURL(firstNonEmpty(payload.Runtime.Update.NotesURL, payload.Client.NotesURL), effective); ok {
 		clientMeta.NotesURL = u
 	}
 	seenUFB := map[string]struct{}{}
-	for _, rawFB := range payload.Client.UpdateFallbackFeedURLs {
+	for _, rawFB := range append(append([]string(nil), payload.Runtime.Update.FallbackFeedURLs...), payload.Client.UpdateFallbackFeedURLs...) {
 		if u, ok := sanitizeFullHTTPSURL(rawFB, effective); ok {
 			key := strings.ToLower(u)
 			if _, exists := seenUFB[key]; !exists && !strings.EqualFold(u, clientMeta.FeedURL) {
@@ -494,6 +566,8 @@ func (c *Client) FetchBootstrapWithProxy(ctx context.Context, sub ParsedSubscrip
 	}
 
 	return BootstrapResult{
+		Brand:     brand,
+		Service:   service,
 		Code:      payload.User.Code,
 		ExpiresAt: payload.User.ExpiresAt,
 		Quota: v1.Quota{
@@ -504,8 +578,12 @@ func (c *Client) FetchBootstrapWithProxy(ctx context.Context, sub ParsedSubscrip
 		},
 		DailyTraffic:       daily,
 		Groups:             GroupStructuredNodes(items),
+		ConfigURL:          configURL,
 		ConfigETag:         payload.Config.ETag,
-		UpdateIntervalSecs: payload.Config.UpdateIntervalSecs,
+		UpdateIntervalSecs: intervalSecs,
+		DiagPingURL:        diagPingURL,
+		DelayTestURL:       delayTestURL,
+		PortalURL:          portalURL,
 		FetchedAtUnix:      time.Now().Unix(),
 		APIBase:            apiBase,
 		FallbackBases:      fallbacks,
@@ -522,10 +600,13 @@ func (c *Client) FetchConfig(ctx context.Context, sub ParsedSubscription, etag s
 // FetchConfigWithProxy calls GET /sub/<token>/chaka/config, optionally trying proxyURL first.
 func (c *Client) FetchConfigWithProxy(ctx context.Context, sub ParsedSubscription, etag, proxyURL string) (ConfigResult, error) {
 	base := c.effectiveBase(sub.BaseURL)
-	if base == "" {
-		return ConfigResult{}, fmt.Errorf("missing server address")
+	endpoint := strings.TrimSpace(sub.ConfigURL)
+	if endpoint == "" {
+		if base == "" {
+			return ConfigResult{}, fmt.Errorf("missing server address")
+		}
+		endpoint = fmt.Sprintf("%s/sub/%s/chaka/config", base, sub.Token)
 	}
-	endpoint := fmt.Sprintf("%s/sub/%s/chaka/config", base, sub.Token)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return ConfigResult{}, err
@@ -771,7 +852,10 @@ func (c *Client) PingDiagWithProxy(ctx context.Context, sub ParsedSubscription, 
 		httpClient = NewClient().HTTP
 	}
 	base := c.effectiveBase(sub.BaseURL)
-	endpoint := fmt.Sprintf("%s/sub/%s/diag/ping", base, sub.Token)
+	endpoint := strings.TrimSpace(sub.DiagPingURL)
+	if endpoint == "" {
+		endpoint = fmt.Sprintf("%s/sub/%s/diag/ping", base, sub.Token)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return v1.DiagResult{OK: false, ErrorMessage: err.Error()}

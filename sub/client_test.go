@@ -232,3 +232,45 @@ func TestBootstrapClientUpdateMetaAnd426(t *testing.T) {
 		t.Fatalf("expected HTTP 426 error message, got %v", cfgErr)
 	}
 }
+
+func TestBootstrapDecodesLiveRuntimeJSON(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"api_version": "1.0",
+			"user": {"code": "dave", "quota": {}, "daily_traffic": []},
+			"nodes": [],
+			"config": {"etag": "\"v3\"", "update_interval_secs": 3600},
+			"runtime": {
+				"brand": "ChakaLive",
+				"service": "live.example.com",
+				"config_url": "https://live.example.com/sub/tok123456789/chaka/config",
+				"update_interval_secs": 1800,
+				"diag_ping_url": "https://live.example.com/sub/tok123456789/diag/ping",
+				"delay_test_url": "https://probe.example.com/204",
+				"portal_url": "https://portal.example.com/",
+				"update": {
+					"feed_url": "https://updates.example.com/chaka.json",
+					"min_version": "0.3.0"
+				}
+			}
+		}`))
+	}))
+	defer srv.Close()
+
+	client := NewClient()
+	parsed, _ := ParseSubURL(srv.URL + "/sub/tok123456789")
+	boot, err := client.FetchBootstrap(context.Background(), parsed)
+	if err != nil {
+		t.Fatalf("FetchBootstrap failed: %v", err)
+	}
+	if boot.Brand != "ChakaLive" || boot.Service != "live.example.com" || boot.UpdateIntervalSecs != 1800 {
+		t.Fatalf("unexpected runtime basics: %+v", boot)
+	}
+	if boot.DelayTestURL != "https://probe.example.com/204" || boot.PortalURL != "https://portal.example.com/" {
+		t.Fatalf("unexpected runtime URLs: %+v", boot)
+	}
+	if boot.ClientUpdate.FeedURL != "https://updates.example.com/chaka.json" || boot.ClientUpdate.MinVersion != "0.3.0" {
+		t.Fatalf("unexpected runtime update meta: %+v", boot.ClientUpdate)
+	}
+}

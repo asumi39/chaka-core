@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	v1 "github.com/asumi39/chaka-core/protocol/v1"
 )
@@ -64,4 +65,82 @@ func TestUpdateSourcePriorityCustomOverrideAndCache(t *testing.T) {
 	if snap.Update == nil || snap.Update.Status != v1.UpdateRequired {
 		t.Fatalf("expected snapshot.Update populated, got %+v", snap.Update)
 	}
+}
+
+func TestLiveRuntimeJSONSyncUpdatesSettingsAndMinVersion(t *testing.T) {
+	t.Setenv("CHAKA_ALLOW_INSECURE_UPDATE_FEED", "1")
+	stage := 1
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sub/toksync12345/chaka/bootstrap":
+			w.Header().Set("Content-Type", "application/json")
+			if stage == 1 {
+				_, _ = w.Write([]byte(`{
+					"api_version": "1.0",
+					"user": {"code": "eve", "quota": {}, "daily_traffic": []},
+					"nodes": [{"name":"🇺🇸DR-Hysteria2","region":"us","tier":"direct","protocol":"hysteria2","title":"Hysteria2"}],
+					"config": {"etag": "\"v1\"", "update_interval_secs": 3600},
+					"runtime": {
+						"brand": "ChakaOne",
+						"service": "one.example.com",
+						"update_interval_secs": 1800,
+						"delay_test_url": "https://probe1.example.com/204",
+						"portal_url": "https://portal1.example.com/",
+						"update": {"latest_version": "0.2.0"}
+					}
+				}`))
+			} else {
+				_, _ = w.Write([]byte(`{
+					"api_version": "1.0",
+					"user": {"code": "eve", "quota": {}, "daily_traffic": []},
+					"nodes": [{"name":"🇺🇸DR-Hysteria2","region":"us","tier":"direct","protocol":"hysteria2","title":"Hysteria2"}],
+					"config": {"etag": "\"v1\"", "update_interval_secs": 900},
+					"runtime": {
+						"brand": "ChakaTwo",
+						"service": "two.example.com",
+						"update_interval_secs": 900,
+						"delay_test_url": "https://probe2.example.com/204",
+						"portal_url": "https://portal2.example.com/",
+						"update": {"latest_version": "0.3.1", "min_version": "0.3.0", "download_url": "https://dl.example.com/0.3.1.dmg"}
+					}
+				}`))
+			}
+		case "/sub/toksync12345/chaka/config":
+			w.Header().Set("ETag", `"v1"`)
+			_, _ = w.Write([]byte("proxies:\n  - { name: \"🇺🇸DR-Hysteria2\", type: hysteria2, server: edge1.example.com, port: 443 }\nproxy-groups:\n  - { name: PROXY, type: select, proxies: [\"🇺🇸DR-Hysteria2\", DIRECT] }\nrules:\n  - MATCH,PROXY\n"))
+		}
+	}))
+	defer srv.Close()
+
+	ctrl, err := NewController(Options{DataDir: t.TempDir(), Kernel: NewStubKernel()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap1, err := ctrl.BindAccount(context.Background(), srv.URL+"/sub/toksync12345")
+	if err != nil {
+		t.Fatalf("BindAccount failed: %v", err)
+	}
+	if snap1.Account.Service != "one.example.com" || snap1.Account.DelayTestURL != "https://probe1.example.com/204" || snap1.Account.UpdateIntervalSecs != 1800 {
+		t.Fatalf("unexpected initial runtime fields: %+v", snap1.Account)
+	}
+
+	stage = 2
+	snap2, err := ctrl.RefreshAccount(context.Background())
+	if err != nil {
+		t.Fatalf("RefreshAccount failed: %v", err)
+	}
+	if snap2.Account.Service != "two.example.com" || snap2.Account.Title != "ChakaTwo" || snap2.Account.DelayTestURL != "https://probe2.example.com/204" || snap2.Account.PortalURL != "https://portal2.example.com/" || snap2.Account.UpdateIntervalSecs != 900 {
+		t.Fatalf("unexpected updated runtime fields: %+v", snap2.Account)
+	}
+
+	// Async forced update check picks up the new min_version automatically.
+	var last *v1.UpdateInfo
+	for i := 0; i < 40; i++ {
+		last = ctrl.Snapshot().Update
+		if last != nil && last.Status == v1.UpdateRequired && last.MinVersion == "0.3.0" {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("expected async update check to observe min_version 0.3.0, got %+v", last)
 }

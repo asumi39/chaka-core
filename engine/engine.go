@@ -154,6 +154,11 @@ func (s *StubKernel) ReloadCount() int {
 type persistedAccount struct {
 	BaseURL            string                 `json:"baseUrl,omitempty"`
 	FallbackBases      []string               `json:"fallbackBases,omitempty"`
+	Service            string                 `json:"service,omitempty"`
+	ConfigURL          string                 `json:"configUrl,omitempty"`
+	DiagPingURL        string                 `json:"diagPingUrl,omitempty"`
+	DelayTestURL       string                 `json:"delayTestUrl,omitempty"`
+	PortalURL          string                 `json:"portalUrl,omitempty"`
 	Token              string                 `json:"token,omitempty"`
 	Code               string                 `json:"code,omitempty"`
 	ExpiresAt          string                 `json:"expiresAt,omitempty"`
@@ -445,36 +450,52 @@ func (c *Controller) StartBackground(ctx context.Context) {
 		}
 	}()
 
-	// Auto-refresh bound subscription metadata/config according to server update interval.
+	// Auto-refresh bound subscription metadata, live runtime JSON, and config (ETag/304).
 	go func() {
-		ticker := time.NewTicker(15 * time.Minute)
+		refreshOnce := func(forceCheck bool) {
+			c.mu.Lock()
+			bound := c.account.Token != ""
+			interval := c.account.UpdateIntervalSecs
+			lastRefresh := c.account.LastRefreshUnix
+			c.mu.Unlock()
+			if !bound {
+				return
+			}
+			if !forceCheck {
+				if interval <= 0 {
+					interval = 3600
+				} else if interval < 300 {
+					interval = 300
+				}
+				if time.Now().Unix()-lastRefresh < int64(interval) {
+					return
+				}
+			}
+			rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			if _, err := c.RefreshAccount(rctx); err != nil {
+				log.Printf("auto-refresh: failed: %v", err)
+			}
+			cancel()
+		}
+
+		// Sync once shortly after launch so live runtime JSON is always fresh.
+		startupTimer := time.NewTimer(15 * time.Second)
+		select {
+		case <-ctx.Done():
+			startupTimer.Stop()
+			return
+		case <-startupTimer.C:
+			refreshOnce(true)
+		}
+
+		ticker := time.NewTicker(5 * time.Minute)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				c.mu.Lock()
-				bound := c.account.Token != ""
-				interval := c.account.UpdateIntervalSecs
-				lastRefresh := c.account.LastRefreshUnix
-				c.mu.Unlock()
-				if !bound {
-					continue
-				}
-				if interval <= 0 {
-					interval = 24 * 3600
-				} else if interval < 3600 {
-					interval = 3600
-				}
-				if time.Now().Unix()-lastRefresh < int64(interval) {
-					continue
-				}
-				rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-				if _, err := c.RefreshAccount(rctx); err != nil {
-					log.Printf("auto-refresh: failed: %v", err)
-				}
-				cancel()
+				refreshOnce(false)
 			}
 		}
 	}()
@@ -549,6 +570,9 @@ func (c *Controller) snapshotLocked() v1.StateSnapshot {
 			Code:               c.account.Code,
 			ExpiresAt:          c.account.ExpiresAt,
 			BaseURL:            c.account.BaseURL,
+			Service:            c.account.Service,
+			PortalURL:          c.account.PortalURL,
+			DelayTestURL:       c.account.DelayTestURL,
 			Title:              c.account.Title,
 			ConfigETag:         c.account.ConfigETag,
 			UpdateIntervalSecs: c.account.UpdateIntervalSecs,
@@ -675,6 +699,7 @@ func (c *Controller) bindSubscription(ctx context.Context, parsed sub.ParsedSubs
 		}
 
 		fallbacks := dedupeBases(activeSub.BaseURL, boot.FallbackBases, []string{oldBase}, existingFallbacks)
+		activeSub.ConfigURL = boot.ConfigURL
 
 		cfgRes, err := c.subClient.FetchConfigWithProxy(ctx, activeSub, prevETag, proxyURL)
 		if err != nil {
@@ -691,13 +716,22 @@ func (c *Controller) bindSubscription(ctx context.Context, parsed sub.ParsedSubs
 		if cfgRes.ETag != "" {
 			etag = cfgRes.ETag
 		}
+		title := boot.Brand
+		if title == "" {
+			title = "Chaka"
+		}
 		nextAccount = persistedAccount{
 			BaseURL:            activeSub.BaseURL,
 			FallbackBases:      fallbacks,
+			Service:            boot.Service,
+			ConfigURL:          boot.ConfigURL,
+			DiagPingURL:        boot.DiagPingURL,
+			DelayTestURL:       boot.DelayTestURL,
+			PortalURL:          boot.PortalURL,
 			Token:              activeSub.Token,
 			Code:               boot.Code,
 			ExpiresAt:          boot.ExpiresAt,
-			Title:              "Chaka",
+			Title:              title,
 			ConfigETag:         etag,
 			UpdateIntervalSecs: boot.UpdateIntervalSecs,
 			LastRefreshUnix:    boot.FetchedAtUnix,
@@ -785,20 +819,35 @@ func (c *Controller) bindSubscription(ctx context.Context, parsed sub.ParsedSubs
 		c.saveBaseYAMLLocked(prevYAML)
 	}
 	c.saveRuntimeStateLocked()
+	updateMetaChanged := !clientUpdateMetaEqual(prevAccount.ClientUpdate, c.account.ClientUpdate)
 	shouldAsyncUpdate := c.autoCheckEnabledLocked() && c.hasAnyUpdateSourceLocked()
 	snap := c.snapshotLocked()
 	c.mu.Unlock()
 	c.notify(snap)
 	if shouldAsyncUpdate {
+		forceUpdate := updateMetaChanged
 		go func() {
 			uctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			if _, err := c.CheckUpdate(uctx, v1.CheckUpdateParams{Force: false}); err != nil {
-				log.Printf("engine: post-bind update check failed: %v", err)
+			if _, err := c.CheckUpdate(uctx, v1.CheckUpdateParams{Force: forceUpdate}); err != nil {
+				log.Printf("engine: post-sync update check failed: %v", err)
 			}
 		}()
 	}
 	return snap, nil
+}
+
+func clientUpdateMetaEqual(a, b sub.ClientUpdateMeta) bool {
+	if a.FeedURL != b.FeedURL || a.LatestVersion != b.LatestVersion || a.MinVersion != b.MinVersion ||
+		a.DownloadURL != b.DownloadURL || a.NotesURL != b.NotesURL || len(a.FallbackFeedURLs) != len(b.FallbackFeedURLs) {
+		return false
+	}
+	for i := range a.FallbackFeedURLs {
+		if a.FallbackFeedURLs[i] != b.FallbackFeedURLs[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // RefreshAccount re-fetches the bound subscription, trying fallback origins in order.
@@ -1028,19 +1077,9 @@ func (c *Controller) SelectNode(p v1.SelectNodeParams) (v1.StateSnapshot, error)
 	}
 	c.selectedNode = p.Node
 	c.saveRuntimeStateLocked()
-	shouldAsyncUpdate := c.autoCheckEnabledLocked() && c.hasAnyUpdateSourceLocked()
 	snap := c.snapshotLocked()
 	c.mu.Unlock()
 	c.notify(snap)
-	if shouldAsyncUpdate {
-		go func() {
-			uctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			if _, err := c.CheckUpdate(uctx, v1.CheckUpdateParams{Force: false}); err != nil {
-				log.Printf("engine: post-bind update check failed: %v", err)
-			}
-		}()
-	}
 	return snap, nil
 }
 
@@ -1053,11 +1092,14 @@ func (c *Controller) TestDelays(p v1.TestDelaysParams) v1.DelayReport {
 
 // TestDelaysContext probes latency with a bounded worker pool honoring ctx.
 func (c *Controller) TestDelaysContext(ctx context.Context, p v1.TestDelaysParams) v1.DelayReport {
-	url := p.URL
+	url := strings.TrimSpace(p.URL)
+	c.mu.Lock()
+	if url == "" {
+		url = strings.TrimSpace(c.account.DelayTestURL)
+	}
 	if url == "" {
 		url = "https://www.gstatic.com/generate_204"
 	}
-	c.mu.Lock()
 	nodes := append([]string(nil), p.Nodes...)
 	if len(nodes) == 0 {
 		for _, g := range c.groups {
@@ -1318,7 +1360,7 @@ func (c *Controller) SetTailnetOptions(p v1.TailnetOptionsParams) (v1.TailnetPro
 // connected in System Proxy mode so the check verifies the real proxy exit IP.
 func (c *Controller) RunDiag(ctx context.Context) v1.DiagResult {
 	c.mu.Lock()
-	base, tok := c.account.BaseURL, c.account.Token
+	base, tok, diagURL := c.account.BaseURL, c.account.Token, c.account.DiagPingURL
 	proxyURL := ""
 	if c.connected && c.tunnelMode == v1.TunnelSystemProxy {
 		proxyURL = fmt.Sprintf("http://127.0.0.1:%d", c.mixedPort)
@@ -1327,5 +1369,5 @@ func (c *Controller) RunDiag(ctx context.Context) v1.DiagResult {
 	if tok == "" {
 		return v1.DiagResult{OK: false, ErrorMessage: "no account bound"}
 	}
-	return c.subClient.PingDiagWithProxy(ctx, sub.ParsedSubscription{BaseURL: base, Token: tok}, proxyURL)
+	return c.subClient.PingDiagWithProxy(ctx, sub.ParsedSubscription{BaseURL: base, Token: tok, DiagPingURL: diagURL}, proxyURL)
 }
