@@ -1,0 +1,209 @@
+package updater
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	v1 "github.com/asumi39/chaka-core/protocol/v1"
+)
+
+func TestCompareVersions(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want int
+	}{
+		{"0.2.0", "0.2.0", 0},
+		{"v0.2.0", "0.2", 0},
+		{"0.2.0", "0.3.0", -1},
+		{"0.10.0", "0.2.9", 1},
+		{"1.0.0-alpha.1", "1.0.0-alpha.2", -1},
+		{"1.0.0-rc.1", "1.0.0", -1},
+		{"1.0.0+build.1", "1.0.0", 0},
+	}
+	for _, tc := range cases {
+		got, ok := CompareVersions(tc.a, tc.b)
+		if !ok || got != tc.want {
+			t.Fatalf("CompareVersions(%q, %q) = (%d, %v), want (%d, true)", tc.a, tc.b, got, ok, tc.want)
+		}
+	}
+	if got := MaxVersion("0.2.0", "0.4.0"); got != "0.4.0" {
+		t.Fatalf("MaxVersion failed: got %q", got)
+	}
+}
+
+func TestUnconfiguredReturnsWithoutNetwork(t *testing.T) {
+	res := NewClient().Check(context.Background(), CheckRequest{
+		CurrentVersion: "0.2.0",
+		AutoCheck:      true,
+	})
+	if res.Info.Status != v1.UpdateUnconfigured {
+		t.Fatalf("expected unconfigured, got %+v", res.Info)
+	}
+}
+
+func TestChakaManifestPlatformAndRequiredFloor(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{
+			"schema_version": 1,
+			"latest_version": "0.3.0",
+			"min_version": "0.2.5",
+			"notes_url": "https://example.com/releases/0.3.0",
+			"platforms": {
+				"darwin-arm64": {
+					"download_url": "https://example.com/Chaka-0.3.0-macos-arm64.dmg",
+					"sha256": "deadbeef"
+				}
+			}
+		}`))
+	}))
+	defer srv.Close()
+
+	c := NewClient()
+	// Below min_version -> update_required
+	res := c.Check(context.Background(), CheckRequest{
+		CurrentVersion: "0.2.0",
+		Platform:       "darwin-arm64",
+		FeedURL:        srv.URL,
+		Source:         "custom",
+		AutoCheck:      true,
+	})
+	if res.Info.Status != v1.UpdateRequired {
+		t.Fatalf("expected update_required, got %+v", res.Info)
+	}
+	if res.Info.SHA256 != "deadbeef" || res.Info.DownloadURL != "https://example.com/Chaka-0.3.0-macos-arm64.dmg" {
+		t.Fatalf("unexpected platform override: %+v", res.Info)
+	}
+
+	// Between min_version and latest_version -> update_available
+	res2 := c.Check(context.Background(), CheckRequest{
+		CurrentVersion: "0.2.5",
+		Platform:       "darwin-arm64",
+		FeedURL:        srv.URL,
+	})
+	if res2.Info.Status != v1.UpdateAvailable {
+		t.Fatalf("expected update_available, got %+v", res2.Info)
+	}
+
+	// At latest_version -> up_to_date
+	res3 := c.Check(context.Background(), CheckRequest{
+		CurrentVersion: "0.3.0",
+		Platform:       "darwin-arm64",
+		FeedURL:        srv.URL,
+	})
+	if res3.Info.Status != v1.UpdateUpToDate {
+		t.Fatalf("expected up_to_date, got %+v", res3.Info)
+	}
+}
+
+func TestManifestSilentMigrationAndFallback(t *testing.T) {
+	newSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"latest_version":"0.4.0","download_url":"https://example.com/v0.4.0.dmg"}`))
+	}))
+	defer newSrv.Close()
+
+	oldSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"latest_version":"0.3.0","feed_url":"` + newSrv.URL + `/manifest.json"}`))
+	}))
+	defer oldSrv.Close()
+
+	res := NewClient().Check(context.Background(), CheckRequest{
+		CurrentVersion: "0.2.0",
+		FeedURL:        oldSrv.URL + "/manifest.json",
+		Source:         "backend",
+	})
+	if res.MigratedFeedURL != newSrv.URL+"/manifest.json" {
+		t.Fatalf("expected migrated feed URL %s, got %q", newSrv.URL+"/manifest.json", res.MigratedFeedURL)
+	}
+	if res.Info.LatestVersion != "0.4.0" {
+		t.Fatalf("expected probed latest 0.4.0, got %+v", res.Info)
+	}
+
+	// Fallback when primary fails
+	resFB := NewClient().Check(context.Background(), CheckRequest{
+		CurrentVersion:   "0.2.0",
+		FeedURL:          "http://127.0.0.1:1/unreachable",
+		FallbackFeedURLs: []string{newSrv.URL + "/manifest.json"},
+	})
+	if resFB.Info.Status != v1.UpdateAvailable || resFB.Info.LatestVersion != "0.4.0" {
+		t.Fatalf("expected fallback success, got %+v", resFB.Info)
+	}
+}
+
+func TestPermanentRedirectMigratesFeed(t *testing.T) {
+	dest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"latest_version":"0.5.0","download_url":"https://example.com/0.5.0.dmg"}`))
+	}))
+	defer dest.Close()
+
+	orig := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, dest.URL+"/update.json", http.StatusPermanentRedirect)
+	}))
+	defer orig.Close()
+
+	res := NewClient().Check(context.Background(), CheckRequest{
+		CurrentVersion: "0.2.0",
+		FeedURL:        orig.URL + "/update.json",
+	})
+	if res.MigratedFeedURL != dest.URL+"/update.json" || res.Info.LatestVersion != "0.5.0" {
+		t.Fatalf("expected 308 redirect migration, got migrated=%q info=%+v", res.MigratedFeedURL, res.Info)
+	}
+}
+
+func TestGitHubReleaseParsingAndMinMarker(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{
+			"tag_name": "v0.3.1",
+			"html_url": "https://example.com/releases/tag/v0.3.1",
+			"body": "Performance improvements\n<!-- chaka-min-version: 0.3.0 -->",
+			"assets": [
+				{"name": "Chaka-0.3.1-macos-arm64.zip", "browser_download_url": "https://example.com/Chaka-0.3.1-macos-arm64.zip"},
+				{"name": "Chaka-0.3.1-macos-arm64.dmg", "browser_download_url": "https://example.com/Chaka-0.3.1-macos-arm64.dmg"},
+				{"name": "SHA256SUMS.txt", "browser_download_url": "https://example.com/SHA256SUMS.txt"}
+			]
+		}`))
+	}))
+	defer srv.Close()
+
+	res := NewClient().Check(context.Background(), CheckRequest{
+		CurrentVersion: "0.2.0",
+		Platform:       "darwin-arm64",
+		FeedURL:        srv.URL,
+	})
+	if res.Info.Status != v1.UpdateRequired || res.Info.MinVersion != "0.3.0" || res.Info.LatestVersion != "0.3.1" {
+		t.Fatalf("unexpected GitHub release evaluation: %+v", res.Info)
+	}
+	if res.Info.DownloadURL != "https://example.com/Chaka-0.3.1-macos-arm64.dmg" {
+		t.Fatalf("expected dmg asset preferred, got %q", res.Info.DownloadURL)
+	}
+}
+
+func TestInlineOnlyMetadataAndStrictMinMerge(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"latest_version":"0.2.5","min_version":"0.1.0"}`))
+	}))
+	defer srv.Close()
+
+	// Backend inline min_version is higher than manifest min_version -> stricter wins.
+	res := NewClient().Check(context.Background(), CheckRequest{
+		CurrentVersion:    "0.2.0",
+		FeedURL:           srv.URL,
+		InlineMinVersion:  "0.2.2",
+		InlineDownloadURL: "https://example.com/dl",
+	})
+	if res.Info.Status != v1.UpdateRequired || res.Info.MinVersion != "0.2.2" {
+		t.Fatalf("expected stricter inline min_version 0.2.2, got %+v", res.Info)
+	}
+
+	// Inline-only (no feed URL)
+	inlineOnly := NewClient().Check(context.Background(), CheckRequest{
+		CurrentVersion:      "0.2.0",
+		Source:              "inline",
+		InlineLatestVersion: "0.2.1",
+		InlineDownloadURL:   "https://example.com/dl",
+	})
+	if inlineOnly.Info.Status != v1.UpdateAvailable || inlineOnly.Info.DownloadURL != "https://example.com/dl" {
+		t.Fatalf("unexpected inline-only result: %+v", inlineOnly.Info)
+	}
+}

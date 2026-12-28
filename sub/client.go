@@ -45,6 +45,16 @@ type ParsedSubscription struct {
 	URL     string
 }
 
+// ClientUpdateMeta holds optional client update metadata advertised by /chaka/bootstrap.
+type ClientUpdateMeta struct {
+	FeedURL          string   `json:"feedUrl,omitempty"`
+	FallbackFeedURLs []string `json:"fallbackFeedUrls,omitempty"`
+	LatestVersion    string   `json:"latestVersion,omitempty"`
+	MinVersion       string   `json:"minVersion,omitempty"`
+	DownloadURL      string   `json:"downloadUrl,omitempty"`
+	NotesURL         string   `json:"notesUrl,omitempty"`
+}
+
 // BootstrapResult holds structured metadata from GET /sub/<token>/chaka/bootstrap.
 type BootstrapResult struct {
 	Code               string
@@ -58,6 +68,7 @@ type BootstrapResult struct {
 	APIBase            string
 	FallbackBases      []string
 	EffectiveBase      string
+	ClientUpdate       ClientUpdateMeta
 }
 
 // ConfigResult holds YAML bytes (or NotModified=true on HTTP 304).
@@ -200,6 +211,25 @@ func NormalizeMigrationBaseURL(raw, currentBase string) (string, bool) {
 	}
 	if isLoopbackHTTP(norm) && isLoopbackHTTP(currentBase) {
 		return norm, true
+	}
+	return "", false
+}
+
+func sanitizeFullHTTPSURL(raw, currentBase string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme == "https" {
+		return u.String(), true
+	}
+	if scheme == "http" && isLoopbackHTTP(fmt.Sprintf("http://%s", u.Host)) && isLoopbackHTTP(currentBase) {
+		return u.String(), true
 	}
 	return "", false
 }
@@ -387,6 +417,14 @@ func (c *Client) FetchBootstrapWithProxy(ctx context.Context, sub ParsedSubscrip
 			ETag               string `json:"etag"`
 			UpdateIntervalSecs int    `json:"update_interval_secs"`
 		} `json:"config"`
+		Client struct {
+			UpdateFeedURL          string   `json:"update_feed_url"`
+			UpdateFallbackFeedURLs []string `json:"update_fallback_feed_urls"`
+			LatestVersion          string   `json:"latest_version"`
+			MinVersion             string   `json:"min_version"`
+			DownloadURL            string   `json:"download_url"`
+			NotesURL               string   `json:"notes_url"`
+		} `json:"client"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 		return BootstrapResult{}, fmt.Errorf("decode bootstrap JSON: %w", err)
@@ -431,6 +469,30 @@ func (c *Client) FetchBootstrapWithProxy(ctx context.Context, sub ParsedSubscrip
 		}
 	}
 
+	clientMeta := ClientUpdateMeta{
+		LatestVersion: strings.TrimSpace(payload.Client.LatestVersion),
+		MinVersion:    strings.TrimSpace(payload.Client.MinVersion),
+	}
+	if u, ok := sanitizeFullHTTPSURL(payload.Client.UpdateFeedURL, effective); ok {
+		clientMeta.FeedURL = u
+	}
+	if u, ok := sanitizeFullHTTPSURL(payload.Client.DownloadURL, effective); ok {
+		clientMeta.DownloadURL = u
+	}
+	if u, ok := sanitizeFullHTTPSURL(payload.Client.NotesURL, effective); ok {
+		clientMeta.NotesURL = u
+	}
+	seenUFB := map[string]struct{}{}
+	for _, rawFB := range payload.Client.UpdateFallbackFeedURLs {
+		if u, ok := sanitizeFullHTTPSURL(rawFB, effective); ok {
+			key := strings.ToLower(u)
+			if _, exists := seenUFB[key]; !exists && !strings.EqualFold(u, clientMeta.FeedURL) {
+				seenUFB[key] = struct{}{}
+				clientMeta.FallbackFeedURLs = append(clientMeta.FallbackFeedURLs, u)
+			}
+		}
+	}
+
 	return BootstrapResult{
 		Code:      payload.User.Code,
 		ExpiresAt: payload.User.ExpiresAt,
@@ -448,6 +510,7 @@ func (c *Client) FetchBootstrapWithProxy(ctx context.Context, sub ParsedSubscrip
 		APIBase:            apiBase,
 		FallbackBases:      fallbacks,
 		EffectiveBase:      effective,
+		ClientUpdate:       clientMeta,
 	}, nil
 }
 
@@ -487,6 +550,17 @@ func (c *Client) FetchConfigWithProxy(ctx context.Context, sub ParsedSubscriptio
 			NotModified:   true,
 			EffectiveBase: effective,
 		}, nil
+	}
+	if resp.StatusCode == http.StatusUpgradeRequired {
+		var bodyErr struct {
+			MinVersion string `json:"min_version"`
+		}
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&bodyErr)
+		msg := "client update required (HTTP 426)"
+		if strings.TrimSpace(bodyErr.MinVersion) != "" {
+			msg = fmt.Sprintf("client update required: minimum version %s (HTTP 426)", strings.TrimSpace(bodyErr.MinVersion))
+		}
+		return ConfigResult{EffectiveBase: effective}, errors.New(msg)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return ConfigResult{EffectiveBase: effective}, fmt.Errorf("config returned HTTP %d", resp.StatusCode)

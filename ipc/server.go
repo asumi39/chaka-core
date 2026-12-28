@@ -180,6 +180,28 @@ func (s *Server) Dispatch(ctx context.Context, raw []byte) (resp v1.Response) {
 		return ok(prof)
 	case "diag.run":
 		return ok(s.ctrl.RunDiag(ctx))
+	case "update.check":
+		var p v1.CheckUpdateParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return errResp(req.ID, "bad_params", err.Error())
+		}
+		uctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		info, err := s.ctrl.CheckUpdate(uctx, p)
+		if err != nil {
+			return errResp(req.ID, "update_check_failed", err.Error())
+		}
+		return ok(info)
+	case "update.setConfig":
+		var p v1.SetUpdateConfigParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return errResp(req.ID, "bad_params", err.Error())
+		}
+		info, err := s.ctrl.SetUpdateConfig(p)
+		if err != nil {
+			return errResp(req.ID, "update_config_failed", err.Error())
+		}
+		return ok(info)
 	default:
 		return errResp(req.ID, "method_not_found", fmt.Sprintf("unknown method %q", req.Method))
 	}

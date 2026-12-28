@@ -179,3 +179,56 @@ func TestPermanentRedirectUpdatesEffectiveBase(t *testing.T) {
 		t.Fatalf("expected EffectiveBase=%s after 308 redirect, got %q", srvB.URL, boot.EffectiveBase)
 	}
 }
+
+func TestBootstrapClientUpdateMetaAnd426(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sub/tok123456789/chaka/bootstrap":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"api_version": "1.0",
+				"user": {"code": "carol", "quota": {}, "daily_traffic": []},
+				"nodes": [],
+				"config": {"etag": "\"v1\"", "update_interval_secs": 3600},
+				"client": {
+					"min_mihomo_version": "1.19.13",
+					"update_feed_url": "https://updates.example.com/chaka.json",
+					"update_fallback_feed_urls": ["https://mirror.example.com/chaka.json", "http://insecure.example.com/chaka.json"],
+					"latest_version": "0.3.0",
+					"min_version": "0.2.5",
+					"download_url": "https://updates.example.com/chaka.dmg",
+					"notes_url": "http://insecure.example.com/notes"
+				}
+			}`))
+		case "/sub/tok123456789/chaka/config":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUpgradeRequired)
+			_, _ = w.Write([]byte(`{"ok":false,"error":"update_required","min_version":"0.2.5"}`))
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient()
+	parsed, err := ParseSubURL(srv.URL + "/sub/tok123456789")
+	if err != nil {
+		t.Fatal(err)
+	}
+	boot, err := client.FetchBootstrap(context.Background(), parsed)
+	if err != nil {
+		t.Fatalf("FetchBootstrap failed: %v", err)
+	}
+	u := boot.ClientUpdate
+	if u.FeedURL != "https://updates.example.com/chaka.json" || u.LatestVersion != "0.3.0" || u.MinVersion != "0.2.5" {
+		t.Fatalf("unexpected client update metadata: %+v", u)
+	}
+	if len(u.FallbackFeedURLs) != 1 || u.FallbackFeedURLs[0] != "https://mirror.example.com/chaka.json" {
+		t.Fatalf("expected only https fallback feed URL, got %v", u.FallbackFeedURLs)
+	}
+	if u.NotesURL != "" {
+		t.Fatalf("expected insecure notes URL dropped, got %q", u.NotesURL)
+	}
+	_, cfgErr := client.FetchConfig(context.Background(), parsed, "")
+	if cfgErr == nil || cfgErr.Error() != "client update required: minimum version 0.2.5 (HTTP 426)" {
+		t.Fatalf("expected HTTP 426 error message, got %v", cfgErr)
+	}
+}

@@ -261,7 +261,7 @@ func TestStartTailnetLoginAutoActivatesAndReloadsKernel(t *testing.T) {
 	}
 	ctrl.SetTailnetLoginDriver(drv)
 
-	reloadsBefore := k.reloadCount
+	reloadsBefore := k.ReloadCount()
 	prof, err := ctrl.StartTailnetLogin(context.Background(), v1.StartTailnetLoginParams{AcceptRoutes: true})
 	if err != nil {
 		t.Fatalf("StartTailnetLogin failed: %v", err)
@@ -274,10 +274,7 @@ func TestStartTailnetLoginAutoActivatesAndReloadsKernel(t *testing.T) {
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		snap := ctrl.Snapshot()
-		if snap.ActiveTailnetID == prof.ID {
-			if k.reloadCount <= reloadsBefore {
-				t.Fatalf("expected kernel reload after auto-activation")
-			}
+		if snap.ActiveTailnetID == prof.ID && k.ReloadCount() > reloadsBefore {
 			if snap.Tailnets[0].Name != "work.ts.net" {
 				t.Fatalf("expected auto-named work.ts.net, got %q", snap.Tailnets[0].Name)
 			}
@@ -285,7 +282,7 @@ func TestStartTailnetLoginAutoActivatesAndReloadsKernel(t *testing.T) {
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	t.Fatalf("timed out waiting for auto-activation of %s, snap=%+v", prof.ID, ctrl.Snapshot())
+	t.Fatalf("timed out waiting for auto-activation and reload of %s, snap=%+v reloads=%d", prof.ID, ctrl.Snapshot(), k.ReloadCount())
 }
 
 func TestServerPushedMigrationAndFallbackRecovery(t *testing.T) {

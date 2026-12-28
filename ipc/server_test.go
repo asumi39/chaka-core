@@ -203,3 +203,62 @@ func TestTailnetOAuthRPCRoundTrip(t *testing.T) {
 	cancel()
 	<-done
 }
+
+func TestUpdateRPCsRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "chaka.sock")
+	ctrl, err := engine.NewController(engine.Options{
+		DataDir: dir,
+		Kernel:  engine.NewStubKernel(),
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := NewServer(ctrl)
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.ListenUnix(ctx, sock)
+	}()
+
+	var conn net.Conn
+	for i := 0; i < 40; i++ {
+		conn, err = net.Dial("unix", sock)
+		if err == nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("dial unix socket failed: %v", err)
+	}
+	defer conn.Close()
+
+	// Reject insecure non-HTTPS override
+	badFeed := "http://insecure.example.com/update.json"
+	badResp := sendRPC(t, conn, "1", "update.setConfig", v1.SetUpdateConfigParams{FeedURL: &badFeed})
+	if badResp.Error == nil || badResp.Error.Code != "update_config_failed" {
+		t.Fatalf("expected update_config_failed for http URL, got %+v", badResp)
+	}
+
+	auto := false
+	okResp := sendRPC(t, conn, "2", "update.setConfig", v1.SetUpdateConfigParams{AutoCheck: &auto})
+	if okResp.Error != nil {
+		t.Fatalf("update.setConfig failed: %+v", okResp.Error)
+	}
+	chkResp := sendRPC(t, conn, "3", "update.check", v1.CheckUpdateParams{CurrentVersion: "0.2.0", Force: true})
+	if chkResp.Error != nil {
+		t.Fatalf("update.check failed: %+v", chkResp.Error)
+	}
+	rawInfo, _ := json.Marshal(chkResp.Result)
+	var info v1.UpdateInfo
+	_ = json.Unmarshal(rawInfo, &info)
+	if info.Status != v1.UpdateUnconfigured || info.AutoCheck {
+		t.Fatalf("unexpected update.check result: %+v", info)
+	}
+
+	cancel()
+	<-done
+}

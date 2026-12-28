@@ -8,6 +8,12 @@ const (
 	Version           = "1.0"
 	MinMihomoVersion  = "1.19.13"
 	DefaultProxyGroup = "PROXY"
+
+	UpdateUnconfigured = "unconfigured"
+	UpdateUpToDate     = "up_to_date"
+	UpdateAvailable    = "update_available"
+	UpdateRequired     = "update_required"
+	UpdateError        = "error"
 )
 
 // TrayState maps directly to the 3-state monochrome Chakana tray icon system.
@@ -140,6 +146,24 @@ type TailnetProfile struct {
 	Error                  string        `json:"error,omitempty"`
 }
 
+// UpdateInfo describes the current software update state and optional minimum version gate.
+type UpdateInfo struct {
+	Status         string `json:"status"`
+	CurrentVersion string `json:"currentVersion"`
+	LatestVersion  string `json:"latestVersion,omitempty"`
+	MinVersion     string `json:"minVersion,omitempty"`
+	DownloadURL    string `json:"downloadUrl,omitempty"`
+	NotesURL       string `json:"notesUrl,omitempty"`
+	ReleaseNotes   string `json:"releaseNotes,omitempty"`
+	SHA256         string `json:"sha256,omitempty"`
+	FeedURL        string `json:"feedUrl,omitempty"`
+	CustomFeedURL  string `json:"customFeedUrl,omitempty"`
+	Source         string `json:"source,omitempty"` // custom | backend | default | inline | none
+	AutoCheck      bool   `json:"autoCheck"`
+	CheckedAtUnix  int64  `json:"checkedAtUnix,omitempty"`
+	Error          string `json:"error,omitempty"`
+}
+
 // StateSnapshot is the single source of truth rendered by all UI clients.
 type StateSnapshot struct {
 	Connected       bool             `json:"connected"`
@@ -153,6 +177,7 @@ type StateSnapshot struct {
 	Tailnets        []TailnetProfile `json:"tailnets"`
 	ActiveTailnetID string           `json:"activeTailnetId,omitempty"`
 	SystemTSAvail   bool             `json:"systemTailscaleAvailable"`
+	Update          *UpdateInfo      `json:"update,omitempty"`
 	LastError       string           `json:"lastError,omitempty"`
 	UpdatedAtUnix   int64            `json:"updatedAtUnix"`
 }
@@ -218,6 +243,18 @@ type TailnetOptionsParams struct {
 	ExitNode               *string  `json:"exitNode,omitempty"`
 	ExitNodeAllowLanAccess *bool    `json:"exitNodeAllowLanAccess,omitempty"`
 	SubnetRoutes           []string `json:"subnetRoutes,omitempty"`
+}
+
+type CheckUpdateParams struct {
+	CurrentVersion string `json:"currentVersion,omitempty"`
+	Platform       string `json:"platform,omitempty"`
+	DefaultFeedURL string `json:"defaultFeedUrl,omitempty"`
+	Force          bool   `json:"force,omitempty"`
+}
+
+type SetUpdateConfigParams struct {
+	FeedURL   *string `json:"feedUrl,omitempty"`
+	AutoCheck *bool   `json:"autoCheck,omitempty"`
 }
 
 type DiagResult struct {

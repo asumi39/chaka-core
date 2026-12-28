@@ -18,6 +18,7 @@ import (
 	"github.com/asumi39/chaka-core/sub"
 	"github.com/asumi39/chaka-core/sysproxy"
 	"github.com/asumi39/chaka-core/tailscale"
+	"github.com/asumi39/chaka-core/updater"
 )
 
 const (
@@ -143,6 +144,13 @@ func (s *StubKernel) LastYAML() []byte {
 	return append([]byte(nil), s.lastYAML...)
 }
 
+// ReloadCount returns the number of Reload calls recorded on the stub kernel.
+func (s *StubKernel) ReloadCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reloadCount
+}
+
 type persistedAccount struct {
 	BaseURL            string                 `json:"baseUrl,omitempty"`
 	FallbackBases      []string               `json:"fallbackBases,omitempty"`
@@ -156,6 +164,7 @@ type persistedAccount struct {
 	Quota              v1.Quota               `json:"quota"`
 	DailyTraffic       []v1.DailyTrafficPoint `json:"dailyTraffic,omitempty"`
 	Groups             []v1.NodeGroup         `json:"groups,omitempty"`
+	ClientUpdate       sub.ClientUpdateMeta   `json:"clientUpdate,omitempty"`
 }
 
 // Controller is the single state machine driving desktop IPC and mobile FFI.
@@ -164,6 +173,7 @@ type Controller struct {
 	dataDir        string
 	ownerUID       int
 	subClient      *sub.Client
+	updateClient   *updater.Client
 	tsMgr          *tailscale.Manager
 	kernel         Kernel
 	sysProxy       sysproxy.Manager
@@ -175,6 +185,7 @@ type Controller struct {
 	tunnelMode   v1.TunnelMode
 	selectedNode string
 	account      persistedAccount
+	updateCfg    persistedUpdateConfig
 	baseYAML     []byte
 	groups       []v1.NodeGroup
 	lastError    string
@@ -189,6 +200,7 @@ type Options struct {
 	SysProxy       sysproxy.Manager
 	MixedPort      int
 	SubClient      *sub.Client
+	UpdateClient   *updater.Client
 	SystemTS       *tailscale.SystemDriver
 	ControllerAddr string
 }
@@ -214,6 +226,9 @@ func NewController(opts Options) (*Controller, error) {
 	if opts.SubClient == nil {
 		opts.SubClient = sub.NewClient()
 	}
+	if opts.UpdateClient == nil {
+		opts.UpdateClient = updater.NewClient()
+	}
 	tsMgr, err := tailscale.NewManager(opts.DataDir, opts.SystemTS)
 	if err != nil {
 		return nil, err
@@ -223,6 +238,7 @@ func NewController(opts Options) (*Controller, error) {
 		dataDir:        opts.DataDir,
 		ownerUID:       opts.OwnerUID,
 		subClient:      opts.SubClient,
+		updateClient:   opts.UpdateClient,
 		tsMgr:          tsMgr,
 		kernel:         opts.Kernel,
 		sysProxy:       opts.SysProxy,
@@ -250,6 +266,7 @@ func (c *Controller) loadPersisted() {
 			c.groups = c.account.Groups
 		}
 	}
+	c.loadUpdateConfigLocked()
 
 	// Restore runtime preferences & clean up dirty system proxies left by a previous crash.
 	var rt persistedRuntimeState
@@ -461,6 +478,8 @@ func (c *Controller) StartBackground(ctx context.Context) {
 			}
 		}
 	}()
+
+	c.startUpdateLoop(ctx)
 }
 
 // Subscribe registers a callback invoked after state mutations.
@@ -541,6 +560,7 @@ func (c *Controller) snapshotLocked() v1.StateSnapshot {
 		Tailnets:        tailnets,
 		ActiveTailnetID: tsList.ActiveID,
 		SystemTSAvail:   tsList.SystemAvailable,
+		Update:          c.updateInfoLocked(),
 		LastError:       c.lastError,
 		UpdatedAtUnix:   time.Now().Unix(),
 	}
@@ -684,6 +704,7 @@ func (c *Controller) bindSubscription(ctx context.Context, parsed sub.ParsedSubs
 			Quota:              boot.Quota,
 			DailyTraffic:       boot.DailyTraffic,
 			Groups:             boot.Groups,
+			ClientUpdate:       boot.ClientUpdate,
 		}
 		if !cfgRes.NotModified && len(cfgRes.BaseYAML) > 0 {
 			nextYAML = cfgRes.BaseYAML
@@ -764,9 +785,19 @@ func (c *Controller) bindSubscription(ctx context.Context, parsed sub.ParsedSubs
 		c.saveBaseYAMLLocked(prevYAML)
 	}
 	c.saveRuntimeStateLocked()
+	shouldAsyncUpdate := c.autoCheckEnabledLocked() && c.hasAnyUpdateSourceLocked()
 	snap := c.snapshotLocked()
 	c.mu.Unlock()
 	c.notify(snap)
+	if shouldAsyncUpdate {
+		go func() {
+			uctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			if _, err := c.CheckUpdate(uctx, v1.CheckUpdateParams{Force: false}); err != nil {
+				log.Printf("engine: post-bind update check failed: %v", err)
+			}
+		}()
+	}
 	return snap, nil
 }
 
@@ -873,9 +904,19 @@ func (c *Controller) Connect() (v1.StateSnapshot, error) {
 		c.lastError = ""
 	}
 	c.saveRuntimeStateLocked()
+	shouldAsyncUpdate := c.autoCheckEnabledLocked() && c.hasAnyUpdateSourceLocked()
 	snap := c.snapshotLocked()
 	c.mu.Unlock()
 	c.notify(snap)
+	if shouldAsyncUpdate {
+		go func() {
+			uctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			if _, err := c.CheckUpdate(uctx, v1.CheckUpdateParams{Force: false}); err != nil {
+				log.Printf("engine: post-bind update check failed: %v", err)
+			}
+		}()
+	}
 	return snap, nil
 }
 
@@ -987,9 +1028,19 @@ func (c *Controller) SelectNode(p v1.SelectNodeParams) (v1.StateSnapshot, error)
 	}
 	c.selectedNode = p.Node
 	c.saveRuntimeStateLocked()
+	shouldAsyncUpdate := c.autoCheckEnabledLocked() && c.hasAnyUpdateSourceLocked()
 	snap := c.snapshotLocked()
 	c.mu.Unlock()
 	c.notify(snap)
+	if shouldAsyncUpdate {
+		go func() {
+			uctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			if _, err := c.CheckUpdate(uctx, v1.CheckUpdateParams{Force: false}); err != nil {
+				log.Printf("engine: post-bind update check failed: %v", err)
+			}
+		}()
+	}
 	return snap, nil
 }
 
