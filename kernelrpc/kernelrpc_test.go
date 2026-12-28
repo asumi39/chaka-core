@@ -1,0 +1,218 @@
+package kernelrpc
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+)
+
+type fakeKernel struct {
+	mu           sync.Mutex
+	lastYAML     string
+	lastMode     string
+	selected     map[string]string
+	closed       int
+	flushed      int
+	validateErr  error
+	delayVal     int
+	delayErr     error
+	stopCount    int
+	startCount   int
+	reloadCount  int
+}
+
+func newFakeKernel() *fakeKernel {
+	return &fakeKernel{selected: map[string]string{}, delayVal: 42}
+}
+
+func (f *fakeKernel) Mode() string     { return "fake" }
+func (f *fakeKernel) Privileged() bool { return true }
+func (f *fakeKernel) Validate(cfgYAML []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.validateErr != nil {
+		return f.validateErr
+	}
+	if len(cfgYAML) == 0 {
+		return fmt.Errorf("empty yaml")
+	}
+	return nil
+}
+func (f *fakeKernel) Start(cfgYAML []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastYAML = string(cfgYAML)
+	f.startCount++
+	return nil
+}
+func (f *fakeKernel) Reload(cfgYAML []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastYAML = string(cfgYAML)
+	f.reloadCount++
+	return nil
+}
+func (f *fakeKernel) Stop() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stopCount++
+	return nil
+}
+func (f *fakeKernel) SetModeFast(mode string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastMode = mode
+	return nil
+}
+func (f *fakeKernel) SelectProxy(group, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.selected[group] = name
+	return nil
+}
+func (f *fakeKernel) CloseAllConnections() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closed = 7
+	return f.closed
+}
+func (f *fakeKernel) FlushDNS() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.flushed++
+}
+func (f *fakeKernel) Delay(name, url string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.delayErr != nil {
+		return 0, f.delayErr
+	}
+	return f.delayVal, nil
+}
+
+func waitForSocket(t *testing.T, sock string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(sock); err == nil {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for socket %s", sock)
+}
+
+func TestKernelRPCRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "kernel.sock")
+	fk := newFakeKernel()
+	srv := NewServer(fk, "v1.19.36", "0.2.0", dir, -1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.ListenUnixWithOwner(ctx, sock, -1)
+	}()
+	waitForSocket(t, sock)
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	cli := NewClient(sock, "v1.19.36")
+
+	info, err := cli.HelperInfo(context.Background())
+	if err != nil {
+		t.Fatalf("HelperInfo failed: %v", err)
+	}
+	if info.ProtocolVersion != ProtocolVersion || info.MihomoVersion != "v1.19.36" || info.CoreVersion != "0.2.0" {
+		t.Fatalf("unexpected HelperInfo: %+v", info)
+	}
+	if info.PID != os.Getpid() || info.BinarySHA256 == "" || info.Running {
+		t.Fatalf("unexpected PID/hash/running: %+v", info)
+	}
+
+	if err := cli.Validate([]byte("mixed-port: 7893\n")); err != nil {
+		t.Fatalf("Validate failed: %v", err)
+	}
+	if err := cli.Validate(nil); err == nil {
+		t.Fatalf("expected error on empty Validate")
+	}
+
+	if err := cli.Start([]byte("mode: rule\n")); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	info, err = cli.HelperInfo(context.Background())
+	if err != nil || !info.Running {
+		t.Fatalf("expected running=true after Start, got info=%+v err=%v", info, err)
+	}
+
+	if err := cli.Reload([]byte("mode: global\n")); err != nil {
+		t.Fatalf("Reload failed: %v", err)
+	}
+	if err := cli.SetModeFast("global"); err != nil {
+		t.Fatalf("SetModeFast failed: %v", err)
+	}
+	if err := cli.SelectProxy("PROXY", "US-1"); err != nil {
+		t.Fatalf("SelectProxy failed: %v", err)
+	}
+	if closed := cli.CloseAllConnections(); closed != 7 {
+		t.Fatalf("CloseAllConnections = %d, want 7", closed)
+	}
+	cli.FlushDNS()
+	delay, err := cli.Delay("US-1", "https://example.com")
+	if err != nil || delay != 42 {
+		t.Fatalf("Delay = (%d, %v), want (42, nil)", delay, err)
+	}
+	if err := cli.Stop(); err != nil {
+		t.Fatalf("Stop failed: %v", err)
+	}
+	info, err = cli.HelperInfo(context.Background())
+	if err != nil || info.Running {
+		t.Fatalf("expected running=false after Stop, got info=%+v err=%v", info, err)
+	}
+
+	fk.mu.Lock()
+	defer fk.mu.Unlock()
+	if fk.startCount != 1 || fk.reloadCount != 1 || fk.stopCount != 1 || fk.flushed != 1 || fk.lastMode != "global" || fk.selected["PROXY"] != "US-1" {
+		t.Fatalf("unexpected kernel state: %+v", fk)
+	}
+}
+
+func TestKernelRPCUnavailableSocket(t *testing.T) {
+	cli := NewClient(filepath.Join(t.TempDir(), "missing.sock"), "v1.19.36")
+	if _, err := cli.HelperInfo(context.Background()); err == nil {
+		t.Fatalf("expected error for missing socket")
+	}
+	if cli.Privileged() {
+		t.Fatalf("expected Privileged=false for missing socket")
+	}
+}
+
+func TestKernelRPCErrorPropagation(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "err.sock")
+	fk := newFakeKernel()
+	fk.delayErr = fmt.Errorf("timeout")
+	srv := NewServer(fk, "v1.19.36", "0.2.0", dir, -1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.ListenUnixWithOwner(ctx, sock, -1)
+	}()
+	waitForSocket(t, sock)
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	cli := NewClient(sock, "v1.19.36")
+	if _, err := cli.Delay("US-1", "https://example.com"); err == nil {
+		t.Fatalf("expected propagated delay error")
+	}
+}

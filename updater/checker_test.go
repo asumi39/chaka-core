@@ -152,15 +152,22 @@ func TestPermanentRedirectMigratesFeed(t *testing.T) {
 }
 
 func TestGitHubReleaseParsingAndMinMarker(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	expectedHash := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/SHA256SUMS.txt" {
+			_, _ = w.Write([]byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  Chaka-0.3.1-macos-arm64.dmg\n" +
+				expectedHash + " *./Chaka-0.3.1-macos-arm64.zip\n"))
+			return
+		}
 		_, _ = w.Write([]byte(`{
 			"tag_name": "v0.3.1",
 			"html_url": "https://example.com/releases/tag/v0.3.1",
 			"body": "Performance improvements\n<!-- chaka-min-version: 0.3.0 -->",
 			"assets": [
-				{"name": "Chaka-0.3.1-macos-arm64.zip", "browser_download_url": "https://example.com/Chaka-0.3.1-macos-arm64.zip"},
-				{"name": "Chaka-0.3.1-macos-arm64.dmg", "browser_download_url": "https://example.com/Chaka-0.3.1-macos-arm64.dmg"},
-				{"name": "SHA256SUMS.txt", "browser_download_url": "https://example.com/SHA256SUMS.txt"}
+				{"name": "Chaka-0.3.1-macos-arm64.zip", "browser_download_url": "` + srv.URL + `/Chaka-0.3.1-macos-arm64.zip"},
+				{"name": "Chaka-0.3.1-macos-arm64.dmg", "browser_download_url": "` + srv.URL + `/Chaka-0.3.1-macos-arm64.dmg"},
+				{"name": "SHA256SUMS.txt", "browser_download_url": "` + srv.URL + `/SHA256SUMS.txt"}
 			]
 		}`))
 	}))
@@ -174,8 +181,11 @@ func TestGitHubReleaseParsingAndMinMarker(t *testing.T) {
 	if res.Info.Status != v1.UpdateRequired || res.Info.MinVersion != "0.3.0" || res.Info.LatestVersion != "0.3.1" {
 		t.Fatalf("unexpected GitHub release evaluation: %+v", res.Info)
 	}
-	if res.Info.DownloadURL != "https://example.com/Chaka-0.3.1-macos-arm64.dmg" {
-		t.Fatalf("expected dmg asset preferred, got %q", res.Info.DownloadURL)
+	if res.Info.DownloadURL != srv.URL+"/Chaka-0.3.1-macos-arm64.zip" {
+		t.Fatalf("expected zip asset preferred on darwin, got %q", res.Info.DownloadURL)
+	}
+	if res.Info.SHA256 != expectedHash {
+		t.Fatalf("expected SHA256 %q, got %q", expectedHash, res.Info.SHA256)
 	}
 }
 

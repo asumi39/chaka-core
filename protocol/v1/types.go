@@ -14,6 +14,12 @@ const (
 	UpdateAvailable    = "update_available"
 	UpdateRequired     = "update_required"
 	UpdateError        = "error"
+
+	HelperNotInstalled = "not_installed"
+	HelperReady        = "ready"
+	HelperOutdated     = "outdated"
+	HelperIncompatible = "incompatible"
+	HelperLegacy       = "legacy"
 )
 
 // TrayState maps directly to the 3-state monochrome Chakana tray icon system.
@@ -77,6 +83,21 @@ type VersionInfo struct {
 	ProtocolVersion  string `json:"protocolVersion"`
 	MinMihomoVersion string `json:"minMihomoVersion"`
 	KernelMode       string `json:"kernelMode"`
+	BinarySHA256     string `json:"binarySha256,omitempty"`
+	PID              int    `json:"pid,omitempty"`
+}
+
+// HelperInfo reports the state of the decoupled privileged TUN kernel helper.
+type HelperInfo struct {
+	Status         string `json:"status"`
+	Installed      bool   `json:"installed"`
+	UpToDate       bool   `json:"upToDate"`
+	LegacyDetected bool   `json:"legacyDetected,omitempty"`
+	HelperVersion  string `json:"helperVersion,omitempty"`
+	MihomoVersion  string `json:"mihomoVersion,omitempty"`
+	ExpectedMihomo string `json:"expectedMihomo,omitempty"`
+	BinarySHA256   string `json:"binarySha256,omitempty"`
+	ExpectedSHA256 string `json:"expectedSha256,omitempty"`
 }
 
 // DailyTrafficPoint represents one UTC day of upload/download bytes.
@@ -193,6 +214,7 @@ type StateSnapshot struct {
 	SystemTSAvail   bool              `json:"systemTailscaleAvailable"`
 	Update          *UpdateInfo       `json:"update,omitempty"`
 	Announcement    *AnnouncementInfo `json:"announcement,omitempty"`
+	Helper          *HelperInfo       `json:"helper,omitempty"`
 	LastError       string            `json:"lastError,omitempty"`
 	UpdatedAtUnix   int64             `json:"updatedAtUnix"`
 }

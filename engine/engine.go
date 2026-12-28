@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/asumi39/chaka-core/kernelrpc"
 	"github.com/asumi39/chaka-core/overlay"
 	v1 "github.com/asumi39/chaka-core/protocol/v1"
 	"github.com/asumi39/chaka-core/sub"
@@ -300,6 +301,7 @@ func (c *Controller) loadPersisted() {
 	}
 
 	// Load base.yaml with automatic fallback to base.yaml.bak if corrupt, invalid, or missing.
+	setKernelTUNTarget(c.kernel, false)
 	loadedYAML := false
 	if raw, err := os.ReadFile(c.baseYAMLPath()); err == nil && len(raw) > 0 {
 		if compiled, err := overlay.Compile(raw, overlay.Options{Mode: string(c.mode), MixedPort: c.mixedPort}); err == nil {
@@ -527,6 +529,8 @@ func (c *Controller) Version() v1.VersionInfo {
 		ProtocolVersion:  v1.Version,
 		MinMihomoVersion: v1.MinMihomoVersion,
 		KernelMode:       c.kernel.Mode(),
+		BinarySHA256:     kernelrpc.ExecutableSHA256(),
+		PID:              os.Getpid(),
 	}
 }
 
@@ -592,6 +596,7 @@ func (c *Controller) snapshotLocked() v1.StateSnapshot {
 		SystemTSAvail:   tsList.SystemAvailable,
 		Update:          c.updateInfoLocked(),
 		Announcement:    ann,
+		Helper:          kernelHelperStatus(c.kernel),
 		LastError:       c.lastError,
 		UpdatedAtUnix:   time.Now().Unix(),
 	}
@@ -928,6 +933,7 @@ func (c *Controller) UnbindAccount() v1.StateSnapshot {
 // Connect compiles, validates, and starts the kernel, preserving selectedNode.
 func (c *Controller) Connect() (v1.StateSnapshot, error) {
 	c.mu.Lock()
+	setKernelTUNTarget(c.kernel, c.tunnelMode == v1.TunnelTUN)
 	if c.tunnelMode == v1.TunnelTUN && !c.kernel.Privileged() {
 		err := fmt.Errorf("TUN mode requires the privileged Chaka helper service")
 		c.lastError = err.Error()
@@ -1034,6 +1040,7 @@ func (c *Controller) SetMode(p v1.SetModeParams) (v1.StateSnapshot, error) {
 	} else if c.connected && (nextTunnel != prevTunnel || nextMode != prevMode) {
 		var cfg []byte
 		if cfg, err = c.compileWithLocked(c.baseYAML, nextMode, nextTunnel); err == nil {
+			setKernelTUNTarget(c.kernel, nextTunnel == v1.TunnelTUN)
 			if err = c.kernel.Validate(cfg); err == nil {
 				if err = c.kernel.Reload(cfg); err == nil {
 					c.mode = nextMode
@@ -1044,10 +1051,14 @@ func (c *Controller) SetMode(p v1.SetModeParams) (v1.StateSnapshot, error) {
 					}
 				}
 			}
+			if err != nil {
+				setKernelTUNTarget(c.kernel, prevTunnel == v1.TunnelTUN)
+			}
 		}
 	} else {
 		c.mode = nextMode
 		c.tunnelMode = nextTunnel
+		setKernelTUNTarget(c.kernel, nextTunnel == v1.TunnelTUN)
 	}
 
 	if err != nil {

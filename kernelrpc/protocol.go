@@ -1,0 +1,137 @@
+// Package kernelrpc defines the frozen, minimal Unix-socket RPC protocol
+// between the user-space Chaka control plane and the privileged TUN kernel helper.
+package kernelrpc
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
+	"sync"
+)
+
+const (
+	// ProtocolVersion identifies the frozen kernel helper RPC contract.
+	ProtocolVersion = "1.0"
+	// HelperVersion identifies this helper implementation revision.
+	HelperVersion = "1.0"
+)
+
+// Kernel is the minimal runtime interface exposed by the privileged helper.
+// It mirrors engine.Kernel without importing engine to prevent import cycles.
+type Kernel interface {
+	Mode() string
+	Privileged() bool
+	Validate(cfgYAML []byte) error
+	Start(cfgYAML []byte) error
+	Reload(cfgYAML []byte) error
+	Stop() error
+	SetModeFast(mode string) error
+	SelectProxy(group, name string) error
+	CloseAllConnections() int
+	FlushDNS()
+	Delay(name, url string) (int, error)
+}
+
+// Info is returned by kernel.version.
+type Info struct {
+	ProtocolVersion string `json:"protocolVersion"`
+	HelperVersion   string `json:"helperVersion"`
+	MihomoVersion   string `json:"mihomoVersion"`
+	CoreVersion     string `json:"coreVersion"`
+	BinarySHA256    string `json:"binarySha256,omitempty"`
+	Privileged      bool   `json:"privileged"`
+	Running         bool   `json:"running"`
+	PID             int    `json:"pid"`
+}
+
+// Request is a newline-delimited JSON-RPC envelope sent to the kernel helper.
+type Request struct {
+	ID      string          `json:"id"`
+	Version string          `json:"version"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+// Response is a newline-delimited JSON-RPC response from the kernel helper.
+type Response struct {
+	ID      string          `json:"id"`
+	Version string          `json:"version"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   *RPCError       `json:"error,omitempty"`
+}
+
+// RPCError carries structured failure codes across kernelrpc.
+type RPCError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+func (e *RPCError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Message
+}
+
+type ConfigParams struct {
+	YAML []byte `json:"yaml"`
+}
+
+type ModeParams struct {
+	Mode string `json:"mode"`
+}
+
+type SelectProxyParams struct {
+	Group string `json:"group"`
+	Name  string `json:"name"`
+}
+
+type DelayParams struct {
+	Name string `json:"name"`
+	URL  string `json:"url"`
+}
+
+type CloseResult struct {
+	Closed int `json:"closed"`
+}
+
+type DelayResult struct {
+	Delay int `json:"delay"`
+}
+
+type OKResult struct {
+	OK bool `json:"ok"`
+}
+
+var (
+	execHashOnce sync.Once
+	execHashVal  string
+)
+
+// ExecutableSHA256 returns the lowercase hex SHA-256 digest of the running
+// executable binary, cached after the first call.
+func ExecutableSHA256() string {
+	execHashOnce.Do(func() {
+		execPath, err := os.Executable()
+		if err != nil {
+			return
+		}
+		if resolved, err := filepath.EvalSymlinks(execPath); err == nil {
+			execPath = resolved
+		}
+		f, err := os.Open(execPath)
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		h := sha256.New()
+		if _, err := io.Copy(h, f); err != nil {
+			return
+		}
+		execHashVal = hex.EncodeToString(h.Sum(nil))
+	})
+	return execHashVal
+}

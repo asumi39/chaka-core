@@ -18,11 +18,17 @@ import (
 
 // Server handles JSON-RPC v1 requests over a Unix domain socket.
 type Server struct {
-	ctrl *engine.Controller
+	ctrl       *engine.Controller
+	onShutdown func()
 }
 
 func NewServer(ctrl *engine.Controller) *Server {
 	return &Server{ctrl: ctrl}
+}
+
+// SetOnShutdown registers an optional callback invoked shortly after core.shutdown.
+func (s *Server) SetOnShutdown(fn func()) {
+	s.onShutdown = fn
 }
 
 // Dispatch processes one JSON-RPC v1 request envelope and returns its response.
@@ -48,6 +54,15 @@ func (s *Server) Dispatch(ctx context.Context, raw []byte) (resp v1.Response) {
 	switch req.Method {
 	case "core.version":
 		return ok(s.ctrl.Version())
+	case "core.shutdown":
+		if s.onShutdown != nil {
+			fn := s.onShutdown
+			go func() {
+				time.Sleep(25 * time.Millisecond)
+				fn()
+			}()
+		}
+		return ok(map[string]bool{"ok": true})
 	case "state.get":
 		return ok(s.ctrl.Snapshot())
 	case "account.bind", "account.signIn":

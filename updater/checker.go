@@ -154,6 +154,8 @@ type parsedManifest struct {
 	latestVersion string
 	minVersion    string
 	downloadURL   string
+	assetName     string
+	shaSumsURL    string
 	notesURL      string
 	releaseNotes  string
 	sha256        string
@@ -234,6 +236,11 @@ func (c *Client) fetchManifest(ctx context.Context, feedURL, platform, userAgent
 	if err != nil {
 		return parsedManifest{}, "", false, err
 	}
+	if pm.sha256 == "" && pm.shaSumsURL != "" && pm.assetName != "" {
+		if sha := c.fetchSHA256FromSums(ctx, pm.shaSumsURL, pm.assetName, userAgent, proxyURL); sha != "" {
+			pm.sha256 = sha
+		}
+	}
 	return pm, effectiveURL, redirected, nil
 }
 
@@ -255,7 +262,7 @@ func decodeManifest(raw []byte, platform string, allowLoopbackHTTP bool) (parsed
 		if valid, err := ValidateHTTPSURL(p.HTMLURL, allowLoopbackHTTP); err == nil {
 			pm.notesURL = valid
 		}
-		pm.downloadURL = pickGitHubAsset(p.Assets, platform, allowLoopbackHTTP)
+		pm.downloadURL, pm.assetName, pm.shaSumsURL = pickGitHubAsset(p.Assets, platform, allowLoopbackHTTP)
 		if pm.downloadURL == "" {
 			pm.downloadURL = pm.notesURL
 		}
@@ -324,7 +331,7 @@ func decodeManifest(raw []byte, platform string, allowLoopbackHTTP bool) (parsed
 func pickGitHubAsset(assets []struct {
 	Name               string `json:"name"`
 	BrowserDownloadURL string `json:"browser_download_url"`
-}, platform string, allowLoopbackHTTP bool) string {
+}, platform string, allowLoopbackHTTP bool) (downloadURL, assetName, shaSumsURL string) {
 	osName, arch := platform, ""
 	if parts := strings.SplitN(platform, "-", 2); len(parts) == 2 {
 		osName, arch = parts[0], parts[1]
@@ -335,7 +342,7 @@ func pickGitHubAsset(assets []struct {
 	var prefs []string
 	switch osName {
 	case "darwin":
-		prefs = []string{".dmg", ".zip", ".tar.gz"}
+		prefs = []string{".zip", ".dmg", ".tar.gz"}
 	case "windows":
 		prefs = []string{".msi", ".exe", ".zip"}
 	default:
@@ -343,14 +350,21 @@ func pickGitHubAsset(assets []struct {
 	}
 
 	bestScore := -1
-	bestURL := ""
 	for _, a := range assets {
-		name := strings.ToLower(strings.TrimSpace(a.Name))
-		if name == "" || strings.HasSuffix(name, "sha256sums.txt") || strings.HasSuffix(name, ".sha256") {
+		origName := strings.TrimSpace(a.Name)
+		name := strings.ToLower(origName)
+		if name == "" {
 			continue
 		}
 		valid, err := ValidateHTTPSURL(a.BrowserDownloadURL, allowLoopbackHTTP)
 		if err != nil {
+			continue
+		}
+		if name == "sha256sums.txt" {
+			shaSumsURL = valid
+			continue
+		}
+		if strings.HasSuffix(name, ".sha256") {
 			continue
 		}
 		score := 0
@@ -375,10 +389,70 @@ func pickGitHubAsset(assets []struct {
 		score += extScore
 		if score > bestScore {
 			bestScore = score
-			bestURL = valid
+			downloadURL = valid
+			assetName = origName
 		}
 	}
-	return bestURL
+	return downloadURL, assetName, shaSumsURL
+}
+
+func (c *Client) fetchSHA256FromSums(ctx context.Context, sumsURL, assetName, userAgent, proxyURL string) string {
+	reqCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, sumsURL, nil)
+	if err != nil {
+		return ""
+	}
+	if userAgent != "" {
+		req.Header.Set("User-Agent", userAgent)
+	}
+	resp, err := c.doWithFallback(req, proxyURL)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if err != nil {
+		return ""
+	}
+	return parseSHA256Sums(raw, assetName)
+}
+
+func parseSHA256Sums(raw []byte, assetName string) string {
+	target := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(assetName), "./"))
+	if target == "" {
+		return ""
+	}
+	lines := strings.Split(string(raw), "\n")
+	for _, line := range lines {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) < 2 {
+			continue
+		}
+		hash := strings.ToLower(fields[0])
+		if len(hash) != 64 {
+			continue
+		}
+		validHex := true
+		for i := 0; i < len(hash); i++ {
+			ch := hash[i]
+			if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+				validHex = false
+				break
+			}
+		}
+		if !validHex {
+			continue
+		}
+		name := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(fields[1]), "*"), "./")
+		if strings.ToLower(name) == target {
+			return hash
+		}
+	}
+	return ""
 }
 
 func truncateNotes(raw string) string {
