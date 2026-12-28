@@ -10,17 +10,17 @@ import (
 )
 
 func TestParseSubURLVariants(t *testing.T) {
+	t.Setenv("CHAKA_API_BASE", "")
 	tok := "abc123def456"
 	cases := []struct {
 		input    string
 		wantBase string
 		wantTok  string
 	}{
-		{tok, DefaultBaseURL, tok},
-		{"chaka://auth?token=" + tok, DefaultBaseURL, tok},
-		{"https://cdn.asumi.xyz/sub/" + tok, "https://cdn.asumi.xyz", tok},
-		{"https://cdn.asumi.xyz/sub/" + tok + "/asumi.yaml", "https://cdn.asumi.xyz", tok},
-		{"asumi://bind?base=https://cdn.asumi.xyz&token=" + tok, "https://cdn.asumi.xyz", tok},
+		{"chaka://auth?base=https%3A%2F%2Fexample.com&token=" + tok, "https://example.com", tok},
+		{"https://example.com/sub/" + tok, "https://example.com", tok},
+		{"https://other.example.net/sub/" + tok + "/asumi.yaml", "https://other.example.net", tok},
+		{"asumi://bind?base=https://legacy.example.org&token=" + tok, "https://legacy.example.org", tok},
 	}
 
 	for _, tc := range cases {
@@ -36,8 +36,20 @@ func TestParseSubURLVariants(t *testing.T) {
 		}
 	}
 
-	if _, err := ParseSubURL("https://cdn.asumi.xyz/panel"); err == nil {
+	if _, err := ParseSubURL(tok); err == nil {
+		t.Fatalf("expected error on bare token without CHAKA_API_BASE")
+	}
+	if _, err := ParseSubURL("chaka://auth?token=" + tok); err == nil {
+		t.Fatalf("expected error on chaka://auth without base")
+	}
+	if _, err := ParseSubURL("https://example.com/panel"); err == nil {
 		t.Fatalf("expected error on non-subscription path")
+	}
+
+	t.Setenv("CHAKA_API_BASE", "https://env.example.com/")
+	gotEnv, err := ParseSubURL(tok)
+	if err != nil || gotEnv.BaseURL != "https://env.example.com" {
+		t.Fatalf("expected CHAKA_API_BASE override for bare token, got %+v err=%v", gotEnv, err)
 	}
 }
 
@@ -49,7 +61,9 @@ func TestNativeBootstrapAndConfigETag(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{
 				"api_version": "1.0",
-				"service": "cdn.asumi.xyz",
+				"service": "test.local",
+				"api_base": "https://next.example.com",
+				"fallback_bases": ["https://old.example.com", "http://insecure.example.com"],
 				"user": {
 					"code": "alice",
 					"expires_at": "2027-01-01",
@@ -81,7 +95,7 @@ func TestNativeBootstrapAndConfigETag(t *testing.T) {
 
 	client := NewClient()
 	client.BaseURLOverride = srv.URL
-	parsed, err := ParseSubURL("chaka://auth?token=tok123456789")
+	parsed, err := ParseSubURL("chaka://auth?base=" + srv.URL + "&token=tok123456789")
 	if err != nil {
 		t.Fatalf("ParseSubURL failed: %v", err)
 	}
@@ -89,6 +103,12 @@ func TestNativeBootstrapAndConfigETag(t *testing.T) {
 	boot, err := client.FetchBootstrap(context.Background(), parsed)
 	if err != nil {
 		t.Fatalf("FetchBootstrap failed: %v", err)
+	}
+	if boot.APIBase != "https://next.example.com" {
+		t.Fatalf("expected parsed api_base, got %q", boot.APIBase)
+	}
+	if len(boot.FallbackBases) != 1 || boot.FallbackBases[0] != "https://old.example.com" {
+		t.Fatalf("expected only valid https fallback_bases, got %v", boot.FallbackBases)
 	}
 	if boot.Code != "alice" || boot.ExpiresAt != "2027-01-01" || len(boot.DailyTraffic) != 1 {
 		t.Fatalf("unexpected bootstrap user: %+v", boot)
@@ -131,5 +151,31 @@ proxies:
 	res, err := client.Fetch(context.Background(), parsed)
 	if err != nil || res.Title != "Chaka" || len(res.Groups) != 2 {
 		t.Fatalf("legacy fallback failed: res=%+v err=%v", res, err)
+	}
+}
+
+func TestPermanentRedirectUpdatesEffectiveBase(t *testing.T) {
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"api_version":"1.0","user":{"code":"bob","quota":{},"daily_traffic":[]},"nodes":[],"config":{"etag":"\"v2\"","update_interval_secs":3600}}`))
+	}))
+	defer srvB.Close()
+
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, srvB.URL+r.URL.Path, http.StatusPermanentRedirect)
+	}))
+	defer srvA.Close()
+
+	client := NewClient()
+	parsed, err := ParseSubURL(srvA.URL + "/sub/tok123456789")
+	if err != nil {
+		t.Fatal(err)
+	}
+	boot, err := client.FetchBootstrap(context.Background(), parsed)
+	if err != nil {
+		t.Fatalf("FetchBootstrap redirect failed: %v", err)
+	}
+	if boot.EffectiveBase != srvB.URL {
+		t.Fatalf("expected EffectiveBase=%s after 308 redirect, got %q", srvB.URL, boot.EffectiveBase)
 	}
 }

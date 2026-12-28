@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -144,6 +145,7 @@ func (s *StubKernel) LastYAML() []byte {
 
 type persistedAccount struct {
 	BaseURL            string                 `json:"baseUrl,omitempty"`
+	FallbackBases      []string               `json:"fallbackBases,omitempty"`
 	Token              string                 `json:"token,omitempty"`
 	Code               string                 `json:"code,omitempty"`
 	ExpiresAt          string                 `json:"expiresAt,omitempty"`
@@ -556,13 +558,52 @@ func (c *Controller) compileLocked() ([]byte, error) {
 	return c.compileWithLocked(c.baseYAML, c.mode, c.tunnelMode)
 }
 
+func dedupeBases(primary string, extras ...[]string) []string {
+	seen := map[string]struct{}{}
+	normPrimary := strings.TrimRight(strings.TrimSpace(primary), "/")
+	if normPrimary != "" {
+		seen[strings.ToLower(normPrimary)] = struct{}{}
+	}
+	out := []string{}
+	for _, list := range extras {
+		for _, raw := range list {
+			cand := strings.TrimRight(strings.TrimSpace(raw), "/")
+			if cand == "" {
+				continue
+			}
+			key := strings.ToLower(cand)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, cand)
+		}
+	}
+	return out
+}
+
+func (c *Controller) localProxyURL() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.connected && c.tunnelMode == v1.TunnelSystemProxy {
+		return fmt.Sprintf("http://127.0.0.1:%d", c.mixedPort)
+	}
+	return ""
+}
+
 // BindAccount signs in natively via /chaka/bootstrap + /chaka/config (ETag/304),
-// validating the candidate config before swapping live state (with automatic rollback).
+// transparently adopting server-pushed api_base migrations (and 308 redirects)
+// and validating the candidate config before swapping live state.
 func (c *Controller) BindAccount(ctx context.Context, input string) (v1.StateSnapshot, error) {
 	parsed, err := sub.ParseSubURL(input)
 	if err != nil {
 		return c.Snapshot(), err
 	}
+	return c.bindSubscription(ctx, parsed, nil)
+}
+
+func (c *Controller) bindSubscription(ctx context.Context, parsed sub.ParsedSubscription, existingFallbacks []string) (v1.StateSnapshot, error) {
+	proxyURL := c.localProxyURL()
 
 	c.mu.Lock()
 	prevETag := ""
@@ -571,25 +612,64 @@ func (c *Controller) BindAccount(ctx context.Context, input string) (v1.StateSna
 	}
 	c.mu.Unlock()
 
+	activeSub := parsed
 	var nextAccount persistedAccount
 	var nextYAML []byte
 	var nextGroups []v1.NodeGroup
 	yamlChanged := false
 
-	boot, bootErr := c.subClient.FetchBootstrap(ctx, parsed)
+	boot, bootErr := c.subClient.FetchBootstrapWithProxy(ctx, activeSub, proxyURL)
 	if bootErr == nil {
-		cfgRes, err := c.subClient.FetchConfig(ctx, parsed, prevETag)
+		oldBase := activeSub.BaseURL
+		if boot.EffectiveBase != "" && !strings.EqualFold(boot.EffectiveBase, activeSub.BaseURL) {
+			activeSub.BaseURL = boot.EffectiveBase
+			activeSub.URL = fmt.Sprintf("%s/sub/%s/%s", activeSub.BaseURL, activeSub.Token, sub.DefaultAliasFile)
+		}
+
+		// Server-pushed api_base migration: probe the new origin first before committing.
+		if boot.APIBase != "" && !strings.EqualFold(boot.APIBase, activeSub.BaseURL) {
+			candidateSub := sub.ParsedSubscription{
+				BaseURL: boot.APIBase,
+				Token:   activeSub.Token,
+				URL:     fmt.Sprintf("%s/sub/%s/%s", boot.APIBase, activeSub.Token, sub.DefaultAliasFile),
+			}
+			probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			migratedBoot, probeErr := c.subClient.FetchBootstrapWithProxy(probeCtx, candidateSub, proxyURL)
+			cancel()
+			if probeErr == nil {
+				oldBase = activeSub.BaseURL
+				activeSub = candidateSub
+				if migratedBoot.EffectiveBase != "" {
+					activeSub.BaseURL = migratedBoot.EffectiveBase
+					activeSub.URL = fmt.Sprintf("%s/sub/%s/%s", activeSub.BaseURL, activeSub.Token, sub.DefaultAliasFile)
+				}
+				boot = migratedBoot
+			} else {
+				log.Printf("engine: api_base migration probe to %s failed, keeping %s: %v", boot.APIBase, activeSub.BaseURL, probeErr)
+			}
+		}
+
+		fallbacks := dedupeBases(activeSub.BaseURL, boot.FallbackBases, []string{oldBase}, existingFallbacks)
+
+		cfgRes, err := c.subClient.FetchConfigWithProxy(ctx, activeSub, prevETag, proxyURL)
 		if err != nil {
 			return c.Snapshot(), err
 		}
+		if cfgRes.EffectiveBase != "" && !strings.EqualFold(cfgRes.EffectiveBase, activeSub.BaseURL) {
+			prev := activeSub.BaseURL
+			activeSub.BaseURL = cfgRes.EffectiveBase
+			fallbacks = dedupeBases(activeSub.BaseURL, fallbacks, []string{prev})
+		}
+
 		nextGroups = boot.Groups
 		etag := boot.ConfigETag
 		if cfgRes.ETag != "" {
 			etag = cfgRes.ETag
 		}
 		nextAccount = persistedAccount{
-			BaseURL:            parsed.BaseURL,
-			Token:              parsed.Token,
+			BaseURL:            activeSub.BaseURL,
+			FallbackBases:      fallbacks,
+			Token:              activeSub.Token,
 			Code:               boot.Code,
 			ExpiresAt:          boot.ExpiresAt,
 			Title:              "Chaka",
@@ -605,16 +685,22 @@ func (c *Controller) BindAccount(ctx context.Context, input string) (v1.StateSna
 			yamlChanged = true
 		}
 	} else {
-		res, err := c.subClient.Fetch(ctx, parsed)
+		res, err := c.subClient.FetchWithProxy(ctx, activeSub, proxyURL)
 		if err != nil {
 			return c.Snapshot(), err
 		}
+		oldBase := activeSub.BaseURL
+		if res.EffectiveBase != "" && !strings.EqualFold(res.EffectiveBase, activeSub.BaseURL) {
+			activeSub.BaseURL = res.EffectiveBase
+		}
+		fallbacks := dedupeBases(activeSub.BaseURL, []string{oldBase}, existingFallbacks)
 		nextGroups = res.Groups
 		nextYAML = res.BaseYAML
 		yamlChanged = true
 		nextAccount = persistedAccount{
-			BaseURL:            parsed.BaseURL,
-			Token:              parsed.Token,
+			BaseURL:            activeSub.BaseURL,
+			FallbackBases:      fallbacks,
+			Token:              activeSub.Token,
 			Title:              res.Title,
 			UpdateIntervalSecs: res.UpdateIntervalSecs,
 			LastRefreshUnix:    res.FetchedAtUnix,
@@ -625,6 +711,7 @@ func (c *Controller) BindAccount(ctx context.Context, input string) (v1.StateSna
 
 	c.mu.Lock()
 	var compiledCandidate []byte
+	var err error
 	if yamlChanged {
 		compiledCandidate, err = c.compileWithLocked(nextYAML, c.mode, c.tunnelMode)
 		if err != nil {
@@ -678,15 +765,38 @@ func (c *Controller) BindAccount(ctx context.Context, input string) (v1.StateSna
 	return snap, nil
 }
 
-// RefreshAccount re-fetches the currently bound subscription.
+// RefreshAccount re-fetches the bound subscription, trying fallback origins in order.
 func (c *Controller) RefreshAccount(ctx context.Context) (v1.StateSnapshot, error) {
 	c.mu.Lock()
 	base, tok := c.account.BaseURL, c.account.Token
+	fbs := append([]string(nil), c.account.FallbackBases...)
 	c.mu.Unlock()
 	if tok == "" {
 		return c.Snapshot(), fmt.Errorf("no account bound")
 	}
-	return c.BindAccount(ctx, fmt.Sprintf("%s/sub/%s/%s", base, tok, sub.DefaultAliasFile))
+
+	candidates := append([]string{base}, dedupeBases(base, fbs)...)
+	var lastErr error
+	for _, cand := range candidates {
+		norm := strings.TrimRight(strings.TrimSpace(cand), "/")
+		if norm == "" {
+			continue
+		}
+		parsed := sub.ParsedSubscription{
+			BaseURL: norm,
+			Token:   tok,
+			URL:     fmt.Sprintf("%s/sub/%s/%s", norm, tok, sub.DefaultAliasFile),
+		}
+		snap, err := c.bindSubscription(ctx, parsed, candidates)
+		if err == nil {
+			return snap, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no server address configured; sign in again with your full personal link")
+	}
+	return c.Snapshot(), lastErr
 }
 
 func (c *Controller) syncSysProxyLocked() error {

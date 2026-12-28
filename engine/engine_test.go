@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -283,4 +286,79 @@ func TestStartTailnetLoginAutoActivatesAndReloadsKernel(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for auto-activation of %s, snap=%+v", prof.ID, ctrl.Snapshot())
+}
+
+func TestServerPushedMigrationAndFallbackRecovery(t *testing.T) {
+	const tok = "tokmigrate12345"
+	makeHandler := func(advertiseBase string, fallbacks []string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/sub/" + tok + "/chaka/bootstrap":
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"api_version":    "1.0",
+					"api_base":       advertiseBase,
+					"fallback_bases": fallbacks,
+					"user": map[string]any{
+						"code":          "alice",
+						"expires_at":    "2027-01-01",
+						"quota":         map[string]any{"total_bytes": 1024},
+						"daily_traffic": []any{},
+					},
+					"nodes": []map[string]any{
+						{"name": "🇺🇸DR-Hysteria2", "region": "us", "region_flag": "🇺🇸", "tier": "direct", "protocol": "hysteria2", "title": "Hysteria2"},
+					},
+					"config": map[string]any{"etag": `"etag1"`, "update_interval_secs": 3600},
+				})
+			case "/sub/" + tok + "/chaka/config":
+				w.Header().Set("ETag", `"etag1"`)
+				_, _ = w.Write([]byte(testBaseYAML))
+			default:
+				http.NotFound(w, r)
+			}
+		}
+	}
+
+	var srvA, srvB *httptest.Server
+	srvB = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		makeHandler(srvB.URL, []string{srvA.URL})(w, r)
+	}))
+	srvA = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		makeHandler(srvB.URL, []string{srvA.URL})(w, r)
+	}))
+	defer srvA.Close()
+
+	dir := t.TempDir()
+	ctrl, err := NewController(Options{DataDir: dir, Kernel: NewStubKernel(), SysProxy: &mockSysProxy{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Bind via srvA -> should probe and silently migrate to srvB, keeping srvA as fallback.
+	snap, err := ctrl.BindAccount(context.Background(), fmt.Sprintf("%s/sub/%s", srvA.URL, tok))
+	if err != nil {
+		t.Fatalf("BindAccount failed: %v", err)
+	}
+	if snap.Account.BaseURL != srvB.URL {
+		t.Fatalf("expected silent migration to srvB=%s, got %q", srvB.URL, snap.Account.BaseURL)
+	}
+
+	// Confirm persisted account.json recorded srvB and srvA fallback.
+	raw, err := os.ReadFile(filepath.Join(dir, "account.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var disk persistedAccount
+	if err := json.Unmarshal(raw, &disk); err != nil {
+		t.Fatal(err)
+	}
+	if disk.BaseURL != srvB.URL || !slices.Contains(disk.FallbackBases, srvA.URL) {
+		t.Fatalf("expected persisted base=%s fallback containing %s, got %+v", srvB.URL, srvA.URL, disk)
+	}
+
+	// Simulate srvB going down -> RefreshAccount must automatically fall back to srvA.
+	srvB.Close()
+	if _, err := ctrl.RefreshAccount(context.Background()); err != nil {
+		t.Fatalf("expected RefreshAccount fallback to srvA to succeed, got %v", err)
+	}
 }

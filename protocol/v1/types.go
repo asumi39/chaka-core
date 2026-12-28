@@ -80,7 +80,7 @@ type DailyTrafficPoint struct {
 	DownloadBytes int64  `json:"downloadBytes"`
 }
 
-// AccountInfo holds non-secret account metadata returned by cdn.asumi.xyz.
+// AccountInfo holds non-secret account metadata returned by the Chaka backend.
 type AccountInfo struct {
 	Bound              bool                `json:"bound"`
 	Code               string              `json:"code,omitempty"`

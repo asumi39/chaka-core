@@ -1,6 +1,6 @@
-// Package sub speaks Chaka's native cdn.asumi.xyz client protocol
+// Package sub speaks Chaka's native client protocol
 // (/sub/<token>/chaka/bootstrap, /chaka/config with ETag/304, /diag/ping)
-// with graceful fallback to /sub/<token>/asumi.yaml.
+// with graceful fallback to /sub/<token>/asumi.yaml and zero hardcoded server domains.
 package sub
 
 import (
@@ -26,7 +26,6 @@ import (
 )
 
 const (
-	DefaultBaseURL   = "https://cdn.asumi.xyz"
 	DefaultAliasFile = "chaka.yaml"
 	ClientVersion    = "0.2.0"
 	MihomoUAVersion  = "1.19.36"
@@ -39,7 +38,7 @@ var (
 	ErrBootstrapUnavailable = errors.New("chaka bootstrap endpoint unavailable")
 )
 
-// ParsedSubscription identifies a normalized cdn.asumi.xyz access token.
+// ParsedSubscription identifies a normalized Chaka server origin and access token.
 type ParsedSubscription struct {
 	BaseURL string
 	Token   string
@@ -56,14 +55,18 @@ type BootstrapResult struct {
 	ConfigETag         string
 	UpdateIntervalSecs int
 	FetchedAtUnix      int64
+	APIBase            string
+	FallbackBases      []string
+	EffectiveBase      string
 }
 
 // ConfigResult holds YAML bytes (or NotModified=true on HTTP 304).
 type ConfigResult struct {
-	BaseYAML    []byte
-	ETag        string
-	Quota       v1.Quota
-	NotModified bool
+	BaseYAML      []byte
+	ETag          string
+	Quota         v1.Quota
+	NotModified   bool
+	EffectiveBase string
 }
 
 // FetchResult holds legacy /asumi.yaml fallback data.
@@ -74,12 +77,13 @@ type FetchResult struct {
 	Quota              v1.Quota
 	Groups             []v1.NodeGroup
 	FetchedAtUnix      int64
+	EffectiveBase      string
 }
 
-// Client talks natively to cdn.asumi.xyz (no custom server URL in UI).
+// Client talks natively to the bound Chaka backend origin.
 type Client struct {
 	HTTP            *http.Client
-	BaseURLOverride string // for unit tests only; falls back to CHAKA_API_BASE or DefaultBaseURL
+	BaseURLOverride string // for unit tests only; falls back to CHAKA_API_BASE or parsed BaseURL
 }
 
 // NewClient creates a native Chaka backend client with explicit transport timeouts.
@@ -99,11 +103,29 @@ func NewClient() *Client {
 	}
 }
 
-func (c *Client) doWithDirectFallback(req *http.Request) (*http.Response, error) {
-	httpClient := c.HTTP
-	if httpClient == nil {
-		httpClient = NewClient().HTTP
+func (c *Client) clientForProxy(proxyURL string) *http.Client {
+	if strings.TrimSpace(proxyURL) != "" {
+		if pu, err := url.Parse(strings.TrimSpace(proxyURL)); err == nil {
+			return &http.Client{
+				Timeout: 15 * time.Second,
+				Transport: &http.Transport{
+					Proxy:                 http.ProxyURL(pu),
+					DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+					TLSHandshakeTimeout:   8 * time.Second,
+					ResponseHeaderTimeout: 10 * time.Second,
+					DisableKeepAlives:     true,
+				},
+			}
+		}
 	}
+	if c.HTTP != nil {
+		return c.HTTP
+	}
+	return NewClient().HTTP
+}
+
+func (c *Client) doWithFallback(req *http.Request, proxyURL string) (*http.Response, error) {
+	httpClient := c.clientForProxy(proxyURL)
 	resp, err := httpClient.Do(req)
 	if err == nil {
 		return resp, nil
@@ -142,10 +164,61 @@ func (c *Client) effectiveBase(parsedBase string) string {
 	if env := strings.TrimSpace(os.Getenv("CHAKA_API_BASE")); env != "" {
 		return strings.TrimRight(env, "/")
 	}
-	if strings.TrimSpace(parsedBase) != "" {
-		return strings.TrimRight(strings.TrimSpace(parsedBase), "/")
+	return strings.TrimRight(strings.TrimSpace(parsedBase), "/")
+}
+
+func normalizeBaseURL(raw string) (string, error) {
+	s := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if s == "" {
+		return "", fmt.Errorf("missing server address")
 	}
-	return DefaultBaseURL
+	u, err := url.Parse(s)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("invalid server address %q", raw)
+	}
+	return fmt.Sprintf("%s://%s", strings.ToLower(u.Scheme), u.Host), nil
+}
+
+func isLoopbackHTTP(base string) bool {
+	u, err := url.Parse(base)
+	if err != nil || u.Scheme != "http" {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	return h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+// NormalizeMigrationBaseURL validates server-pushed or redirected origins.
+// Production origins must use https://; loopback http:// is allowed for local tests.
+func NormalizeMigrationBaseURL(raw, currentBase string) (string, bool) {
+	norm, err := normalizeBaseURL(raw)
+	if err != nil {
+		return "", false
+	}
+	if strings.HasPrefix(norm, "https://") {
+		return norm, true
+	}
+	if isLoopbackHTTP(norm) && isLoopbackHTTP(currentBase) {
+		return norm, true
+	}
+	return "", false
+}
+
+func effectiveBaseFromResponse(requestedBase string, resp *http.Response) string {
+	if resp == nil || resp.Request == nil || resp.Request.URL == nil {
+		return requestedBase
+	}
+	if !subPathRe.MatchString(resp.Request.URL.Path) {
+		return requestedBase
+	}
+	cand := fmt.Sprintf("%s://%s", strings.ToLower(resp.Request.URL.Scheme), resp.Request.URL.Host)
+	if strings.EqualFold(cand, requestedBase) {
+		return requestedBase
+	}
+	if norm, ok := NormalizeMigrationBaseURL(cand, requestedBase); ok {
+		return norm
+	}
+	return requestedBase
 }
 
 // UserAgent returns Chaka's identifier including mihomo token so panel UA_TABLE routes cleanly.
@@ -154,18 +227,26 @@ func UserAgent() string {
 }
 
 // ParseSubURL accepts:
-//   - native deep link: chaka://auth?token=<token>
-//   - legacy deep link: asumi://bind?base=...&token=<token>
-//   - cdn.asumi.xyz URL: https://cdn.asumi.xyz/sub/<token>(/...)
-//   - raw personal access pass: <token>
+//   - native deep link: chaka://auth?base=<https://host>&token=<token>
+//   - legacy deep link: asumi://bind?base=<https://host>&token=<token>
+//   - full subscription URL: https://<host>/sub/<token>(/...)
+//   - raw token only when CHAKA_API_BASE is explicitly set in environment (dev/tests)
 func ParseSubURL(raw string) (ParsedSubscription, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ParsedSubscription{}, fmt.Errorf("empty access pass")
 	}
 
+	envBase := strings.TrimRight(strings.TrimSpace(os.Getenv("CHAKA_API_BASE")), "/")
+
 	if rawTokRe.MatchString(s) {
-		base := DefaultBaseURL
+		if envBase == "" {
+			return ParsedSubscription{}, fmt.Errorf("please paste your full personal link (https://.../sub/...) or use one-tap sign-in from your invite page")
+		}
+		base, err := normalizeBaseURL(envBase)
+		if err != nil {
+			return ParsedSubscription{}, err
+		}
 		return ParsedSubscription{
 			BaseURL: base,
 			Token:   s,
@@ -183,7 +264,17 @@ func ParseSubURL(raw string) (ParsedSubscription, error) {
 		if !rawTokRe.MatchString(tok) {
 			return ParsedSubscription{}, fmt.Errorf("invalid token in chaka://auth link")
 		}
-		base := DefaultBaseURL
+		rawBase := strings.TrimSpace(u.Query().Get("base"))
+		if rawBase == "" {
+			rawBase = envBase
+		}
+		if rawBase == "" {
+			return ParsedSubscription{}, fmt.Errorf("sign-in link is missing server address; open your invite page or paste your full subscription link")
+		}
+		base, err := normalizeBaseURL(rawBase)
+		if err != nil {
+			return ParsedSubscription{}, fmt.Errorf("invalid server address in chaka://auth link: %w", err)
+		}
 		return ParsedSubscription{
 			BaseURL: base,
 			Token:   tok,
@@ -193,13 +284,20 @@ func ParseSubURL(raw string) (ParsedSubscription, error) {
 
 	if u.Scheme == "asumi" && u.Host == "bind" {
 		q := u.Query()
-		base := strings.TrimRight(strings.TrimSpace(q.Get("base")), "/")
-		if base == "" {
-			base = DefaultBaseURL
-		}
 		tok := strings.TrimSpace(q.Get("token"))
 		if !rawTokRe.MatchString(tok) {
 			return ParsedSubscription{}, fmt.Errorf("invalid token in asumi://bind link")
+		}
+		rawBase := strings.TrimSpace(q.Get("base"))
+		if rawBase == "" {
+			rawBase = envBase
+		}
+		if rawBase == "" {
+			return ParsedSubscription{}, fmt.Errorf("sign-in link is missing server address; open your invite page or paste your full subscription link")
+		}
+		base, err := normalizeBaseURL(rawBase)
+		if err != nil {
+			return ParsedSubscription{}, fmt.Errorf("invalid server address in asumi://bind link: %w", err)
 		}
 		return ParsedSubscription{
 			BaseURL: base,
@@ -215,7 +313,7 @@ func ParseSubURL(raw string) (ParsedSubscription, error) {
 	if m == nil {
 		return ParsedSubscription{}, fmt.Errorf("URL path does not match /sub/<token>")
 	}
-	base := fmt.Sprintf("%s://%s", u.Scheme, u.Host)
+	base := fmt.Sprintf("%s://%s", strings.ToLower(u.Scheme), u.Host)
 	tok := m[1]
 	return ParsedSubscription{
 		BaseURL: base,
@@ -226,11 +324,15 @@ func ParseSubURL(raw string) (ParsedSubscription, error) {
 
 // FetchBootstrap calls GET /sub/<token>/chaka/bootstrap for structured account & node metadata.
 func (c *Client) FetchBootstrap(ctx context.Context, sub ParsedSubscription) (BootstrapResult, error) {
-	httpClient := c.HTTP
-	if httpClient == nil {
-		httpClient = http.DefaultClient
-	}
+	return c.FetchBootstrapWithProxy(ctx, sub, "")
+}
+
+// FetchBootstrapWithProxy calls GET /sub/<token>/chaka/bootstrap, optionally trying proxyURL first.
+func (c *Client) FetchBootstrapWithProxy(ctx context.Context, sub ParsedSubscription, proxyURL string) (BootstrapResult, error) {
 	base := c.effectiveBase(sub.BaseURL)
+	if base == "" {
+		return BootstrapResult{}, fmt.Errorf("missing server address")
+	}
 	endpoint := fmt.Sprintf("%s/sub/%s/chaka/bootstrap", base, sub.Token)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -238,21 +340,25 @@ func (c *Client) FetchBootstrap(ctx context.Context, sub ParsedSubscription) (Bo
 	}
 	req.Header.Set("User-Agent", UserAgent())
 
-	resp, err := c.doWithDirectFallback(req)
+	resp, err := c.doWithFallback(req, proxyURL)
 	if err != nil {
 		return BootstrapResult{}, fmt.Errorf("bootstrap request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
+	effective := effectiveBaseFromResponse(base, resp)
+
 	if resp.StatusCode == http.StatusNotFound {
-		return BootstrapResult{}, ErrBootstrapUnavailable
+		return BootstrapResult{EffectiveBase: effective}, ErrBootstrapUnavailable
 	}
 	if resp.StatusCode != http.StatusOK {
-		return BootstrapResult{}, fmt.Errorf("bootstrap returned HTTP %d", resp.StatusCode)
+		return BootstrapResult{EffectiveBase: effective}, fmt.Errorf("bootstrap returned HTTP %d", resp.StatusCode)
 	}
 
 	var payload struct {
-		User struct {
+		APIBase       string   `json:"api_base"`
+		FallbackBases []string `json:"fallback_bases"`
+		User          struct {
 			Code      string `json:"code"`
 			ExpiresAt string `json:"expires_at"`
 			Quota     struct {
@@ -309,6 +415,22 @@ func (c *Client) FetchBootstrap(ctx context.Context, sub ParsedSubscription) (Bo
 		})
 	}
 
+	apiBase := ""
+	if norm, ok := NormalizeMigrationBaseURL(payload.APIBase, effective); ok {
+		apiBase = norm
+	}
+	seenFB := map[string]struct{}{}
+	fallbacks := make([]string, 0, len(payload.FallbackBases))
+	for _, rawFB := range payload.FallbackBases {
+		if norm, ok := NormalizeMigrationBaseURL(rawFB, effective); ok {
+			key := strings.ToLower(norm)
+			if _, exists := seenFB[key]; !exists {
+				seenFB[key] = struct{}{}
+				fallbacks = append(fallbacks, norm)
+			}
+		}
+	}
+
 	return BootstrapResult{
 		Code:      payload.User.Code,
 		ExpiresAt: payload.User.ExpiresAt,
@@ -323,16 +445,23 @@ func (c *Client) FetchBootstrap(ctx context.Context, sub ParsedSubscription) (Bo
 		ConfigETag:         payload.Config.ETag,
 		UpdateIntervalSecs: payload.Config.UpdateIntervalSecs,
 		FetchedAtUnix:      time.Now().Unix(),
+		APIBase:            apiBase,
+		FallbackBases:      fallbacks,
+		EffectiveBase:      effective,
 	}, nil
 }
 
 // FetchConfig calls GET /sub/<token>/chaka/config with optional If-None-Match ETag.
 func (c *Client) FetchConfig(ctx context.Context, sub ParsedSubscription, etag string) (ConfigResult, error) {
-	httpClient := c.HTTP
-	if httpClient == nil {
-		httpClient = http.DefaultClient
-	}
+	return c.FetchConfigWithProxy(ctx, sub, etag, "")
+}
+
+// FetchConfigWithProxy calls GET /sub/<token>/chaka/config, optionally trying proxyURL first.
+func (c *Client) FetchConfigWithProxy(ctx context.Context, sub ParsedSubscription, etag, proxyURL string) (ConfigResult, error) {
 	base := c.effectiveBase(sub.BaseURL)
+	if base == "" {
+		return ConfigResult{}, fmt.Errorf("missing server address")
+	}
 	endpoint := fmt.Sprintf("%s/sub/%s/chaka/config", base, sub.Token)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -343,53 +472,60 @@ func (c *Client) FetchConfig(ctx context.Context, sub ParsedSubscription, etag s
 		req.Header.Set("If-None-Match", strings.TrimSpace(etag))
 	}
 
-	resp, err := c.doWithDirectFallback(req)
+	resp, err := c.doWithFallback(req, proxyURL)
 	if err != nil {
 		return ConfigResult{}, fmt.Errorf("fetch config: %w", err)
 	}
 	defer resp.Body.Close()
 
+	effective := effectiveBaseFromResponse(base, resp)
+
 	if resp.StatusCode == http.StatusNotModified {
 		return ConfigResult{
-			ETag:        resp.Header.Get("ETag"),
-			Quota:       ParseUserInfo(resp.Header.Get("subscription-userinfo")),
-			NotModified: true,
+			ETag:          resp.Header.Get("ETag"),
+			Quota:         ParseUserInfo(resp.Header.Get("subscription-userinfo")),
+			NotModified:   true,
+			EffectiveBase: effective,
 		}, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return ConfigResult{}, fmt.Errorf("config returned HTTP %d", resp.StatusCode)
+		return ConfigResult{EffectiveBase: effective}, fmt.Errorf("config returned HTTP %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return ConfigResult{}, fmt.Errorf("read config body: %w", err)
 	}
 	return ConfigResult{
-		BaseYAML: body,
-		ETag:     resp.Header.Get("ETag"),
-		Quota:    ParseUserInfo(resp.Header.Get("subscription-userinfo")),
+		BaseYAML:      body,
+		ETag:          resp.Header.Get("ETag"),
+		Quota:         ParseUserInfo(resp.Header.Get("subscription-userinfo")),
+		EffectiveBase: effective,
 	}, nil
 }
 
 // Fetch downloads /asumi.yaml directly as fallback for older panels.
 func (c *Client) Fetch(ctx context.Context, sub ParsedSubscription) (FetchResult, error) {
-	httpClient := c.HTTP
-	if httpClient == nil {
-		httpClient = http.DefaultClient
-	}
+	return c.FetchWithProxy(ctx, sub, "")
+}
+
+// FetchWithProxy downloads /chaka.yaml directly, optionally trying proxyURL first.
+func (c *Client) FetchWithProxy(ctx context.Context, sub ParsedSubscription, proxyURL string) (FetchResult, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sub.URL, nil)
 	if err != nil {
 		return FetchResult{}, err
 	}
 	req.Header.Set("User-Agent", UserAgent())
 
-	resp, err := c.doWithDirectFallback(req)
+	resp, err := c.doWithFallback(req, proxyURL)
 	if err != nil {
 		return FetchResult{}, fmt.Errorf("fetch subscription: %w", err)
 	}
 	defer resp.Body.Close()
 
+	effective := effectiveBaseFromResponse(sub.BaseURL, resp)
+
 	if resp.StatusCode != http.StatusOK {
-		return FetchResult{}, fmt.Errorf("subscription returned HTTP %d", resp.StatusCode)
+		return FetchResult{EffectiveBase: effective}, fmt.Errorf("subscription returned HTTP %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
@@ -409,6 +545,7 @@ func (c *Client) Fetch(ctx context.Context, sub ParsedSubscription) (FetchResult
 		Quota:              ParseUserInfo(resp.Header.Get("subscription-userinfo")),
 		Groups:             groups,
 		FetchedAtUnix:      time.Now().Unix(),
+		EffectiveBase:      effective,
 	}, nil
 }
 

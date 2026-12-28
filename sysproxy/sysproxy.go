@@ -2,7 +2,7 @@
 // so desktop clients work cleanly without requiring privileged TUN mode.
 package sysproxy
 
-// DefaultMixedPort matches cdn.asumi.xyz frame.asumi.yaml mixed-port.
+// DefaultMixedPort matches the default Chaka overlay mixed-port.
 const DefaultMixedPort = 7893
 
 // Manager controls OS-level system proxy state with crash recovery and Proxy Guard support.

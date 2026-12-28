@@ -1,5 +1,5 @@
 // Package overlay compiles a deterministic runtime mihomo YAML config from
-// cdn.asumi.xyz's base asumi.yaml without altering the backend template.
+// the backend's base subscription YAML without altering the template.
 package overlay
 
 import (
