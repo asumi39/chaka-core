@@ -22,6 +22,21 @@ import (
 // MihomoVersion identifies the pinned embedded MetaCubeX/mihomo core.
 const MihomoVersion = "v1.19.36"
 
+// idleShutdownYAML clears active listeners (external-controller, mixed-port, DNS, TUN)
+// before executor.Shutdown() because Shutdown alone leaves those listeners bound.
+var idleShutdownYAML = []byte(`mode: rule
+mixed-port: 0
+external-controller: ""
+dns:
+  enable: false
+tun:
+  enable: false
+proxies: []
+proxy-groups: []
+rules:
+  - MATCH,DIRECT
+`)
+
 // MihomoKernel embeds MetaCubeX/mihomo directly with gVisor TUN and native
 // type: tailscale + ts:// MagicDNS support (requires build tag `with_gvisor`).
 type MihomoKernel struct {
@@ -106,6 +121,9 @@ func (m *MihomoKernel) Stop() (err error) {
 		}
 	}()
 	_ = m.closeAllLocked()
+	if idleCfg, parseErr := executor.ParseWithBytes(idleShutdownYAML); parseErr == nil {
+		hub.ApplyConfig(idleCfg)
+	}
 	executor.Shutdown()
 	m.running = false
 	return nil
