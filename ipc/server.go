@@ -55,6 +55,9 @@ func (s *Server) Dispatch(ctx context.Context, raw []byte) (resp v1.Response) {
 	case "core.version":
 		return ok(s.ctrl.Version())
 	case "core.shutdown":
+		// Disconnect synchronously before replying so TUN, system proxy, and DNS
+		// caches are cleaned up before the client exits.
+		s.ctrl.Disconnect()
 		if s.onShutdown != nil {
 			fn := s.onShutdown
 			go func() {

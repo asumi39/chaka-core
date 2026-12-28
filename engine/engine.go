@@ -44,17 +44,17 @@ type Kernel interface {
 
 // StubKernel is an in-memory Kernel implementation for scaffolding and tests.
 type StubKernel struct {
-	mu            sync.Mutex
-	running       bool
-	lastYAML      []byte
-	selected      map[string]string
-	lastMode      string
-	validateErr   error
-	reloadErr     error
-	closedCount   int
-	flushedCount  int
-	startCount    int
-	reloadCount   int
+	mu           sync.Mutex
+	running      bool
+	lastYAML     []byte
+	selected     map[string]string
+	lastMode     string
+	validateErr  error
+	reloadErr    error
+	closedCount  int
+	flushedCount int
+	startCount   int
+	reloadCount  int
 }
 
 func NewStubKernel() *StubKernel {
@@ -176,6 +176,7 @@ type persistedAccount struct {
 
 // Controller is the single state machine driving desktop IPC and mobile FFI.
 type Controller struct {
+	sysProxyMu     sync.Mutex // lock order: always acquire sysProxyMu before mu
 	mu             sync.Mutex
 	dataDir        string
 	ownerUID       int
@@ -258,10 +259,10 @@ func NewController(opts Options) (*Controller, error) {
 	return c, nil
 }
 
-func (c *Controller) accountPath() string      { return filepath.Join(c.dataDir, "account.json") }
-func (c *Controller) baseYAMLPath() string     { return filepath.Join(c.dataDir, "base.yaml") }
+func (c *Controller) accountPath() string        { return filepath.Join(c.dataDir, "account.json") }
+func (c *Controller) baseYAMLPath() string       { return filepath.Join(c.dataDir, "base.yaml") }
 func (c *Controller) baseYAMLBackupPath() string { return filepath.Join(c.dataDir, "base.yaml.bak") }
-func (c *Controller) runtimeStatePath() string { return filepath.Join(c.dataDir, "runtime_state.json") }
+func (c *Controller) runtimeStatePath() string   { return filepath.Join(c.dataDir, "runtime_state.json") }
 
 func (c *Controller) loadPersisted() {
 	if c.dataDir == "" {
@@ -423,32 +424,38 @@ func (c *Controller) reapplySelectedNodeLocked() {
 // loops until ctx is canceled.
 func (c *Controller) StartBackground(ctx context.Context) {
 	// Proxy Guard: detects Wi-Fi/SSID changes that clear macOS system proxy settings.
+	// Serialized via sysProxyMu so it can never race with Disconnect() and re-enable the proxy.
 	go func() {
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
+		guardOnce := func() {
+			c.sysProxyMu.Lock()
+			defer c.sysProxyMu.Unlock()
+			c.mu.Lock()
+			shouldGuard := c.connected && c.tunnelMode == v1.TunnelSystemProxy
+			port := c.mixedPort
+			ov := c.tsMgr.ActiveOverlay()
+			isSystemTS := ov != nil && ov.Driver == string(v1.DriverSystem)
+			c.mu.Unlock()
+			if !shouldGuard {
+				return
+			}
+			reapplied, err := c.sysProxy.EnsureApplied("127.0.0.1", port, sysproxy.DefaultBypassDomains(isSystemTS))
+			if err != nil {
+				log.Printf("proxy-guard: check failed: %v", err)
+			} else if reapplied {
+				log.Printf("proxy-guard: re-applied system proxy after OS network drift")
+				c.mu.Lock()
+				c.saveRuntimeStateLocked()
+				c.mu.Unlock()
+			}
+		}
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				c.mu.Lock()
-				shouldGuard := c.connected && c.tunnelMode == v1.TunnelSystemProxy
-				port := c.mixedPort
-				ov := c.tsMgr.ActiveOverlay()
-				isSystemTS := ov != nil && ov.Driver == string(v1.DriverSystem)
-				c.mu.Unlock()
-				if !shouldGuard {
-					continue
-				}
-				reapplied, err := c.sysProxy.EnsureApplied("127.0.0.1", port, sysproxy.DefaultBypassDomains(isSystemTS))
-				if err != nil {
-					log.Printf("proxy-guard: check failed: %v", err)
-				} else if reapplied {
-					log.Printf("proxy-guard: re-applied system proxy after OS network drift")
-					c.mu.Lock()
-					c.saveRuntimeStateLocked()
-					c.mu.Unlock()
-				}
+				guardOnce()
 			}
 		}
 	}()
@@ -908,7 +915,10 @@ func (c *Controller) syncSysProxyLocked() error {
 
 // UnbindAccount clears credentials and disconnects the proxy cleanly.
 func (c *Controller) UnbindAccount() v1.StateSnapshot {
+	c.sysProxyMu.Lock()
+	defer c.sysProxyMu.Unlock()
 	c.mu.Lock()
+	wasTUN := c.connected && c.tunnelMode == v1.TunnelTUN
 	_ = c.kernel.Stop()
 	c.connected = false
 	_ = c.syncSysProxyLocked()
@@ -926,12 +936,17 @@ func (c *Controller) UnbindAccount() v1.StateSnapshot {
 	c.saveRuntimeStateLocked()
 	snap := c.snapshotLocked()
 	c.mu.Unlock()
+	if wasTUN {
+		kernelrpc.FlushSystemDNSCache()
+	}
 	c.notify(snap)
 	return snap
 }
 
 // Connect compiles, validates, and starts the kernel, preserving selectedNode.
 func (c *Controller) Connect() (v1.StateSnapshot, error) {
+	c.sysProxyMu.Lock()
+	defer c.sysProxyMu.Unlock()
 	c.mu.Lock()
 	setKernelTUNTarget(c.kernel, c.tunnelMode == v1.TunnelTUN)
 	if c.tunnelMode == v1.TunnelTUN && !c.kernel.Privileged() {
@@ -986,7 +1001,10 @@ func (c *Controller) Connect() (v1.StateSnapshot, error) {
 
 // Disconnect stops the kernel cleanly and restores OS system proxy state.
 func (c *Controller) Disconnect() v1.StateSnapshot {
+	c.sysProxyMu.Lock()
+	defer c.sysProxyMu.Unlock()
 	c.mu.Lock()
+	wasTUN := c.connected && c.tunnelMode == v1.TunnelTUN
 	_ = c.kernel.Stop()
 	c.connected = false
 	_ = c.syncSysProxyLocked()
@@ -994,6 +1012,9 @@ func (c *Controller) Disconnect() v1.StateSnapshot {
 	chownTreeIfRoot(c.dataDir, c.ownerUID)
 	snap := c.snapshotLocked()
 	c.mu.Unlock()
+	if wasTUN {
+		kernelrpc.FlushSystemDNSCache()
+	}
 	c.notify(snap)
 	return snap
 }
@@ -1001,6 +1022,8 @@ func (c *Controller) Disconnect() v1.StateSnapshot {
 // SetMode updates proxy routing mode (fast in-place swap) and/or tunnel capture mode
 // (two-phase validated reload with rollback).
 func (c *Controller) SetMode(p v1.SetModeParams) (v1.StateSnapshot, error) {
+	c.sysProxyMu.Lock()
+	defer c.sysProxyMu.Unlock()
 	c.mu.Lock()
 	prevMode := c.mode
 	prevTunnel := c.tunnelMode
@@ -1067,8 +1090,12 @@ func (c *Controller) SetMode(p v1.SetModeParams) (v1.StateSnapshot, error) {
 		c.lastError = ""
 	}
 	c.saveRuntimeStateLocked()
+	leftTUN := prevTunnel == v1.TunnelTUN && nextTunnel == v1.TunnelSystemProxy && err == nil
 	snap := c.snapshotLocked()
 	c.mu.Unlock()
+	if leftTUN {
+		kernelrpc.FlushSystemDNSCache()
+	}
 	c.notify(snap)
 	return snap, err
 }
@@ -1178,6 +1205,8 @@ func (c *Controller) TestDelaysContext(ctx context.Context, p v1.TestDelaysParam
 // sleep/wake or physical interface changes without tearing down active TUN
 // interfaces or dropping live connections.
 func (c *Controller) ReconcileNetwork(ctx context.Context) (v1.StateSnapshot, error) {
+	c.sysProxyMu.Lock()
+	defer c.sysProxyMu.Unlock()
 	c.mu.Lock()
 	if !c.connected {
 		snap := c.snapshotLocked()
@@ -1262,6 +1291,8 @@ func (c *Controller) CancelTailnetLogin(id string) (v1.StateSnapshot, error) {
 
 // RemoveTailnet deletes an embedded profile and reloads if it had been active.
 func (c *Controller) RemoveTailnet(id string) (v1.TailnetListResult, error) {
+	c.sysProxyMu.Lock()
+	defer c.sysProxyMu.Unlock()
 	wasActive := c.tsMgr.ActiveID() == id
 	if err := c.tsMgr.Remove(id); err != nil {
 		return c.tsMgr.List(), err
@@ -1284,6 +1315,8 @@ func (c *Controller) RemoveTailnet(id string) (v1.TailnetListResult, error) {
 
 // SwitchTailnet enforces single-active switching with validated reload and rollback.
 func (c *Controller) SwitchTailnet(id string) (v1.StateSnapshot, error) {
+	c.sysProxyMu.Lock()
+	defer c.sysProxyMu.Unlock()
 	prevID := c.tsMgr.ActiveID()
 	if _, err := c.tsMgr.Switch(id); err != nil {
 		return c.Snapshot(), err
@@ -1320,6 +1353,8 @@ func (c *Controller) SwitchTailnet(id string) (v1.StateSnapshot, error) {
 
 // DisconnectTailnet deactivates any active Tailnet with validated reload and rollback.
 func (c *Controller) DisconnectTailnet() (v1.StateSnapshot, error) {
+	c.sysProxyMu.Lock()
+	defer c.sysProxyMu.Unlock()
 	prevID := c.tsMgr.ActiveID()
 	if err := c.tsMgr.Disconnect(); err != nil {
 		return c.Snapshot(), err

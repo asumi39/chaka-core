@@ -113,11 +113,17 @@ func (s *Server) Dispatch(raw []byte) (resp Response) {
 		chownMihomoArtifacts(s.dataDir, s.socketUID)
 		return ok(OKResult{OK: true})
 	case "kernel.stop":
+		s.mu.Lock()
+		wasRunning := s.running
+		s.mu.Unlock()
 		err := s.kernel.Stop()
 		s.mu.Lock()
 		s.running = false
 		s.mu.Unlock()
 		chownMihomoArtifacts(s.dataDir, s.socketUID)
+		if wasRunning {
+			FlushSystemDNSCache()
+		}
 		if err != nil {
 			return errResp(req.ID, "stop_failed", err.Error())
 		}
@@ -193,6 +199,7 @@ func (s *Server) ListenUnixWithOwner(ctx context.Context, socketPath string, soc
 		s.mu.Unlock()
 		if wasRunning {
 			_ = s.kernel.Stop()
+			FlushSystemDNSCache()
 		}
 		chownMihomoArtifacts(s.dataDir, s.socketUID)
 	}()

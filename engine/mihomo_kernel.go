@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/asumi39/chaka-core/kernelrpc"
 	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/adapter/outboundgroup"
 	"github.com/metacubex/mihomo/component/resolver"
@@ -18,6 +19,7 @@ import (
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/hub/route"
 	"github.com/metacubex/mihomo/listener"
+	LC "github.com/metacubex/mihomo/listener/config"
 	"github.com/metacubex/mihomo/tunnel"
 	"github.com/metacubex/mihomo/tunnel/statistic"
 )
@@ -111,6 +113,7 @@ func (m *MihomoKernel) Stop() (err error) {
 	_ = m.closeAllLocked()
 	releaseListeners()
 	executor.Shutdown()
+	kernelrpc.FlushSystemDNSCache()
 	m.running = false
 	return nil
 }
@@ -202,7 +205,7 @@ func (m *MihomoKernel) Delay(name, url string) (int, error) {
 }
 
 // releaseListeners closes the listeners executor.Shutdown() leaves bound
-// (external-controller, DNS, HTTP/SOCKS/mixed) without touching mihomo's
+// (external-controller, DNS, HTTP/SOCKS/mixed, TUN) without touching mihomo's
 // global log level (which races with in-flight proxy goroutines).
 func releaseListeners() {
 	defer func() { _ = recover() }()
@@ -211,4 +214,5 @@ func releaseListeners() {
 	listener.ReCreateHTTP(0, tunnel.Tunnel)
 	listener.ReCreateSocks(0, tunnel.Tunnel)
 	listener.ReCreateMixed(0, tunnel.Tunnel)
+	listener.ReCreateTun(LC.Tun{Enable: false}, tunnel.Tunnel)
 }

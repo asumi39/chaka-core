@@ -9,10 +9,10 @@ import (
 )
 
 type fakeRunner struct {
-	calls    []string
-	proxyOn  bool
-	server   string
-	port     string
+	calls   []string
+	proxyOn bool
+	server  string
+	port    string
 }
 
 func (f *fakeRunner) Run(name string, args ...string) ([]byte, error) {
@@ -91,13 +91,43 @@ func TestDarwinManagerEnableDisable(t *testing.T) {
 		t.Fatalf("expected all three proxy states turned off, got %v", fr.calls)
 	}
 
-	// Idempotent second disable performs zero calls.
+	// Idempotent second disable performs no proxy-state writes.
 	before := len(fr.calls)
 	if err := mgr.Disable(); err != nil {
 		t.Fatalf("second Disable failed: %v", err)
 	}
-	if len(fr.calls) != before {
-		t.Fatalf("expected idempotent second disable to run no commands")
+	for _, c := range fr.calls[before:] {
+		if strings.Contains(c, "-setwebproxystate") ||
+			strings.Contains(c, "-setsecurewebproxystate") ||
+			strings.Contains(c, "-setsocksfirewallproxystate") {
+			t.Fatalf("expected idempotent second disable to perform no state writes, got %s", c)
+		}
+	}
+}
+
+func TestDarwinManagerDisableClearsUntrackedMatchingPortOnly(t *testing.T) {
+	// Untracked active service on Chaka's port (7893) must be disabled even when touched is empty.
+	frChaka := &fakeRunner{proxyOn: true, server: "127.0.0.1", port: "7893"}
+	mgrChaka := NewDarwinManager(frChaka)
+	if err := mgrChaka.Disable(); err != nil {
+		t.Fatalf("Disable on untracked 7893 failed: %v", err)
+	}
+	if !slices.Contains(frChaka.calls, "networksetup -setwebproxystate Wi-Fi off") ||
+		!slices.Contains(frChaka.calls, "networksetup -setsecurewebproxystate Wi-Fi off") ||
+		!slices.Contains(frChaka.calls, "networksetup -setsocksfirewallproxystate Wi-Fi off") {
+		t.Fatalf("expected untracked 127.0.0.1:7893 service disabled, got %v", frChaka.calls)
+	}
+
+	// Active service on another port (7890) must be left untouched.
+	frOther := &fakeRunner{proxyOn: true, server: "127.0.0.1", port: "7890"}
+	mgrOther := NewDarwinManager(frOther)
+	if err := mgrOther.Disable(); err != nil {
+		t.Fatalf("Disable with foreign 7890 failed: %v", err)
+	}
+	for _, c := range frOther.calls {
+		if strings.Contains(c, "proxystate") {
+			t.Fatalf("should not disable unrelated port 7890 proxy: %s", c)
+		}
 	}
 }
 

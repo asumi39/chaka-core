@@ -31,9 +31,10 @@ func (osRunner) Run(name string, args ...string) ([]byte, error) {
 // DarwinManager configures macOS Wi-Fi/Ethernet system proxies via `networksetup`
 // with per-command timeouts, crash cleanup, and Proxy Guard drift detection.
 type DarwinManager struct {
-	mu      sync.Mutex
-	runner  CommandRunner
-	touched []string
+	mu       sync.Mutex
+	runner   CommandRunner
+	touched  []string
+	lastPort int
 }
 
 // NewPlatformManager returns a macOS system proxy manager backed by `networksetup`.
@@ -64,6 +65,7 @@ func (d *DarwinManager) Enable(host string, port int, bypass []string) error {
 }
 
 func (d *DarwinManager) applyToServicesLocked(services []string, host string, port int, bypass []string) error {
+	d.lastPort = port
 	portStr := strconv.Itoa(port)
 	var firstErr error
 	for _, svc := range services {
@@ -93,10 +95,41 @@ func (d *DarwinManager) Disable() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if len(d.touched) == 0 {
+	port := d.lastPort
+	if port <= 0 {
+		port = DefaultMixedPort
+	}
+	portStr := strconv.Itoa(port)
+
+	targetSet := make(map[string]struct{}, len(d.touched))
+	var targets []string
+	add := func(svc string) {
+		s := strings.TrimSpace(svc)
+		if s == "" {
+			return
+		}
+		if _, exists := targetSet[s]; exists {
+			return
+		}
+		targetSet[s] = struct{}{}
+		targets = append(targets, s)
+	}
+	for _, svc := range d.touched {
+		add(svc)
+	}
+	if active, err := d.activeServices(); err == nil {
+		for _, svc := range active {
+			if d.proxyMatches(svc, "-getwebproxy", "127.0.0.1", portStr) ||
+				d.proxyMatches(svc, "-getsecurewebproxy", "127.0.0.1", portStr) ||
+				d.proxyMatches(svc, "-getsocksfirewallproxy", "127.0.0.1", portStr) {
+				add(svc)
+			}
+		}
+	}
+	if len(targets) == 0 {
 		return nil
 	}
-	err := d.disableListLocked(d.touched)
+	err := d.disableListLocked(targets)
 	d.touched = nil
 	return err
 }
