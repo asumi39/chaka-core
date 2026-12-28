@@ -21,25 +21,23 @@ Chaka models every Tailnet as a `TailnetProfile` and guarantees **at most one ac
 
 Switching from Tailnet A to Tailnet B strictly executes: stop A → start/select B → recompile overlay → atomic `mihomo` reload. This eliminates MagicDNS collisions, overlapping subnet routes, and multi-`tsnet` memory spikes.
 
-## 4. Deterministic Overlay for `cdn.asumi.xyz`
+## 4. Deterministic Overlay for Chaka Backend Configs
 
-The backend `configs/clash/frame.asumi.yaml` ships safe bypass defaults for third-party Clash clients running alongside external `tailscaled`. `overlay.Compile` transforms `asumi.yaml` locally at runtime without breaking any third-party client compatibility:
+The Chaka backend Clash YAML ships safe bypass defaults for third-party Clash clients running alongside external `tailscaled`. `overlay.Compile` transforms the base YAML locally at runtime without breaking any third-party client compatibility:
 
 | Active Tailnet State | `tun.route-exclude-address` | `dns.nameserver-policy["+.ts.net"]` | Tailnet CIDR Rules | `proxies` Injection |
 | --- | --- | --- | --- | --- |
 | Off or `driver: "system"` | Keeps `100.64.0.0/10` & `fd7a:115c:a1e0::/48` | Keeps `100.100.100.100` | Keeps `DIRECT` | None |
 | `driver: "embedded"` | Removes `100.64.0.0/10` & `fd7a:115c:a1e0::/48` | Rewrites to `ts://<proxyName>` | Rewrites to `<proxyName>` + injects `DOMAIN-SUFFIX,ts.net` and profile subnets | Injects single `type: tailscale` outbound |
 
-## 5. `cdn.asumi.xyz` Backend Integration
+## 5. Chaka Native Backend Integration
 
-- **Phase A (zero backend changes, implemented in M0)**:
-  - Fetches `/sub/<token>/asumi.yaml` with `User-Agent: Chaka/0.1.0 (<os>) mihomo/1.19.36`.
-  - Reads `subscription-userinfo` (UTC monthly usage / soft quota / expiry), `profile-update-interval`, and `profile-title`.
-  - Runs quick health checks via `/sub/<token>/diag/ping`.
-- **Phase B (incremental backend enhancements, planned)**:
-  - `GET /sub/{token}/meta` JSON endpoint (structured node groups, client update notice).
-  - Binary `.mrs` rule-set variants to minimize mobile / iOS memory footprint.
-  - `asumi://bind?base=...&token=...` one-tap onboarding link and QR code.
+- Zero hardcoded backend domains: clients onboard via `chaka://auth?base=<origin>&token=<token>` links or explicit subscription URLs carrying the server origin.
+- Native endpoints:
+  - `GET /sub/<token>/chaka/bootstrap` — returns user metadata, structured node groups, config ETag, and optional `api_base` / `fallback_bases` for silent domain migration.
+  - `GET /sub/<token>/chaka/config` — fetches Clash YAML with `User-Agent: Chaka/0.2.0 (<os>) mihomo/1.19.36`, `If-None-Match` ETag caching, and `subscription-userinfo` quota headers.
+  - `GET /sub/<token>/diag/ping` — quick connection and exit-IP health check.
+- Supports HTTP `308` permanent redirects, probe-before-commit `api_base` migration, and automatic failover across `fallback_bases`.
 
 ## 6. Platform Transport & Upgrade Paths
 

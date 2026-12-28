@@ -19,7 +19,7 @@ func TestOverlayParsesWithLiveMihomoAndTailscale(t *testing.T) {
 	dataDir := t.TempDir()
 	constant.SetHomeDir(dataDir)
 
-	// Hermetic offline fixture mirroring cdn.asumi.xyz frame.asumi.yaml structure
+	// Hermetic offline fixture mirroring Chaka backend Clash YAML structure
 	// (rule-providers omitted so the test never hits the network).
 	const baseYAML = `
 mode: rule
@@ -46,10 +46,10 @@ tun:
 proxies:
   - name: "🇺🇸DR-Hysteria2"
     type: hysteria2
-    server: edge1.asumi.xyz
+    server: edge1.example.com
     port: 443
     password: "test-password"
-    sni: edge1.asumi.xyz
+    sni: edge1.example.com
 proxy-groups:
   - name: PROXY
     type: select
@@ -114,10 +114,10 @@ tun:
 proxies:
   - name: "🇺🇸DR-Hysteria2"
     type: hysteria2
-    server: edge1.asumi.xyz
+    server: edge1.example.com
     port: 443
     password: "test-password"
-    sni: edge1.asumi.xyz
+    sni: edge1.example.com
 proxy-groups:
   - name: PROXY
     type: select
@@ -171,16 +171,16 @@ tun:
 proxies:
   - name: "🇺🇸DR-Hysteria2"
     type: hysteria2
-    server: edge1.asumi.xyz
+    server: edge1.example.com
     port: 443
     password: "test-password"
-    sni: edge1.asumi.xyz
+    sni: edge1.example.com
   - name: "🇯🇵DR-Hysteria2"
     type: hysteria2
-    server: edge2.asumi.xyz
+    server: edge2.example.com
     port: 443
     password: "test-password"
-    sni: edge2.asumi.xyz
+    sni: edge2.example.com
 proxy-groups:
   - name: PROXY
     type: select

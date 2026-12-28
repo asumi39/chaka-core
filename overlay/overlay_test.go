@@ -16,7 +16,7 @@ dns:
   nameserver-policy:
     "+.ts.net":
       - "100.100.100.100"
-    "+.asumi.xyz":
+    "+.example.com":
       - "https://223.5.5.5/dns-query"
 tun:
   enable: false
@@ -27,7 +27,7 @@ tun:
 proxies:
   - name: "🇺🇸DR-Hysteria2"
     type: hysteria2
-    server: edge1.asumi.xyz
+    server: edge1.example.com
     port: 443
 proxy-groups:
   - name: PROXY
@@ -39,7 +39,7 @@ rules:
   - PROCESS-NAME,WeChat,DIRECT
   - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
   - IP-CIDR6,fd7a:115c:a1e0::/48,DIRECT,no-resolve
-  - RULE-SET,asumi-domain,DIRECT
+  - RULE-SET,service-domain,DIRECT
   - MATCH,PROXY
 `
 
@@ -126,7 +126,7 @@ func TestCompileOffAndSystemModesPreserveBypass(t *testing.T) {
 			if !slices.Contains(cfg.Rules, "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve") {
 				t.Fatalf("expected CGNAT v4 DIRECT rule, got %v", cfg.Rules)
 			}
-			if !slices.Contains(cfg.Rules, "PROCESS-NAME,WeChat,DIRECT") || !slices.Contains(cfg.Rules, "RULE-SET,asumi-domain,DIRECT") {
+			if !slices.Contains(cfg.Rules, "PROCESS-NAME,WeChat,DIRECT") || !slices.Contains(cfg.Rules, "RULE-SET,service-domain,DIRECT") {
 				t.Fatalf("non-tailscale rules must stay intact: %v", cfg.Rules)
 			}
 		})
@@ -171,7 +171,7 @@ func TestCompileEmbeddedTailnetRewritesAndRecompilesCleanly(t *testing.T) {
 	if got := cfg.DNS.NameserverPolicy[TailscaleDomainPolicyKey]; !slices.Equal(got, []string{"ts://" + wantName}) {
 		t.Fatalf("expected +.ts.net -> ts://%s, got %v", wantName, got)
 	}
-	if got := cfg.DNS.NameserverPolicy["+.asumi.xyz"]; !slices.Equal(got, []string{"https://223.5.5.5/dns-query"}) {
+	if got := cfg.DNS.NameserverPolicy["+.example.com"]; !slices.Equal(got, []string{"https://223.5.5.5/dns-query"}) {
 		t.Fatalf("unrelated DNS policy changed: %v", got)
 	}
 
@@ -237,7 +237,7 @@ tun:
 proxies:
   - name: "🇺🇸DR-Hysteria2"
     type: hysteria2
-    server: edge1.asumi.xyz
+    server: edge1.example.com
     port: 443
 proxy-groups:
   - name: PROXY

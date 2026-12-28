@@ -106,7 +106,7 @@ All platforms render the same six stacked regions inside one unified view:
 
 ## 6. Localization
 
-All Chaka clients support three canonical UI locales plus system auto-detection, matching `cdn.asumi.xyz`:
+All Chaka clients support three canonical UI locales plus system auto-detection, matching the Chaka web console:
 
 - `system` (default): resolves from OS preferred languages (`zh-Hant` / `zh-TW` / `zh-HK` / `zh-MO` → `zh-Hant`; `zh-Hans` / `zh-CN` / `zh-SG` / bare `zh` → `zh-Hans`; `en*` → `en`; fallback `en`).
 - `en`: English (`English`)

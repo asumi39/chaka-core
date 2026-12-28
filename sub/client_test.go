@@ -86,7 +86,7 @@ func TestNativeBootstrapAndConfigETag(t *testing.T) {
 			_, _ = w.Write([]byte("proxies:\n  - { name: \"🇺🇸DR-Hysteria2\", type: hysteria2 }\n"))
 		case "/sub/tok123456789/diag/ping":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"ok":true,"client_ip":"103.11.79.132","ip_family":"ipv4","geo":"US","is_exit_ip":true,"server_time_iso":"2026-12-27T14:00:00Z"}`))
+			_, _ = w.Write([]byte(`{"ok":true,"client_ip":"203.0.113.10","ip_family":"ipv4","geo":"US","is_exit_ip":true,"server_time_iso":"2026-12-27T14:00:00Z"}`))
 		default:
 			http.NotFound(w, r)
 		}

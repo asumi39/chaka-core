@@ -1,6 +1,6 @@
 # chaka-core
 
-Shared Go core, protocol contract (`protocol/v1`), brand assets (`brand/` — **V2-2d · Obsidian Indigo**), and release artifacts for **Chaka** — a "Less is More" proxy client built around the embedded **`MetaCubeX/mihomo` `v1.19.36`** kernel with native multi-tailnet switching and first-class `cdn.asumi.xyz` integration.
+Shared Go core, protocol contract (`protocol/v1`), brand assets (`brand/` — **V2-2d · Obsidian Indigo**), and release artifacts for **Chaka** — a "Less is More" proxy client built around the embedded **`MetaCubeX/mihomo` `v1.19.36`** kernel with native multi-tailnet switching (official Tailscale interactive browser OAuth) and first-class Chaka native backend integration.
 
 ## Repository Role (Single Source of Truth)
 
@@ -17,7 +17,7 @@ All 5 native client repositories consume `chaka-core`:
 ## Packages
 
 - `protocol/v1` — Versioned JSON-RPC v1 schema and Go types.
-- `sub/` — `cdn.asumi.xyz` subscription parser, `subscription-userinfo` quota parser, node grouping, and `/diag/ping` client.
+- `sub/` — Chaka native bootstrap/config client, ETag sync, silent `api_base` / `fallback_bases` migration, `subscription-userinfo` quota parser, node grouping, and `/diag/ping` client.
 - `overlay/` — Deterministic `asumi.yaml` runtime overlay compiler (switches between system `tailscaled` bypass and embedded `tsnet` + `ts://` MagicDNS).
 - `tailscale/` — Mutually exclusive single-active Tailnet manager (`EmbeddedDriver` + desktop `SystemDriver`).
 - `engine/` — Unified state controller + live `MihomoKernel` (`v1.19.36`, `-tags with_gvisor` required for gVisor TUN and native `type: tailscale`).

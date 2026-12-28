@@ -31,11 +31,11 @@ tun:
 proxies:
   - name: "🇺🇸DR-Hysteria2"
     type: hysteria2
-    server: edge1.asumi.xyz
+    server: edge1.example.com
     port: 443
   - name: "🇯🇵DR-Hysteria2"
     type: hysteria2
-    server: edge2.asumi.xyz
+    server: edge2.example.com
     port: 443
 proxy-groups:
   - name: PROXY
