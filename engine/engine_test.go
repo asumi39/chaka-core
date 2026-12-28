@@ -362,3 +362,38 @@ func TestServerPushedMigrationAndFallbackRecovery(t *testing.T) {
 		t.Fatalf("expected RefreshAccount fallback to srvA to succeed, got %v", err)
 	}
 }
+
+func TestReconcileNetworkInTUNModeDoesNotDropConnectionsOrReload(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "base.yaml"), []byte(testBaseYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	k := NewStubKernel()
+	ctrl, err := NewController(Options{DataDir: dir, Kernel: k, SysProxy: &mockSysProxy{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ctrl.SetMode(v1.SetModeParams{TunnelMode: v1.TunnelTUN}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ctrl.Connect(); err != nil {
+		t.Fatal(err)
+	}
+
+	flushedBefore := k.flushedCount
+	closedBefore := k.closedCount
+	reloadsBefore := k.reloadCount
+
+	if _, err := ctrl.ReconcileNetwork(context.Background()); err != nil {
+		t.Fatalf("ReconcileNetwork failed: %v", err)
+	}
+	if k.flushedCount <= flushedBefore {
+		t.Fatalf("expected FlushDNS during ReconcileNetwork")
+	}
+	if k.closedCount != closedBefore {
+		t.Fatalf("expected no CloseAllConnections in TUN mode, before=%d after=%d", closedBefore, k.closedCount)
+	}
+	if k.reloadCount != reloadsBefore {
+		t.Fatalf("expected no Reload in TUN mode, before=%d after=%d", reloadsBefore, k.reloadCount)
+	}
+}

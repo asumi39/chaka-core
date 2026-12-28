@@ -1055,8 +1055,9 @@ func (c *Controller) TestDelaysContext(ctx context.Context, p v1.TestDelaysParam
 	return v1.DelayReport{Delays: delays}
 }
 
-// ReconcileNetwork refreshes OS proxy, DNS caches, and TUN interface bindings
-// after macOS sleep/wake cycles or Wi-Fi/Ethernet transitions.
+// ReconcileNetwork refreshes OS proxy settings and DNS response cache after
+// sleep/wake or physical interface changes without tearing down active TUN
+// interfaces or dropping live connections.
 func (c *Controller) ReconcileNetwork(ctx context.Context) (v1.StateSnapshot, error) {
 	c.mu.Lock()
 	if !c.connected {
@@ -1068,22 +1069,17 @@ func (c *Controller) ReconcileNetwork(ctx context.Context) (v1.StateSnapshot, er
 	c.kernel.FlushDNS()
 	if c.tunnelMode == v1.TunnelSystemProxy {
 		err = c.syncSysProxyLocked()
-	} else {
-		_ = c.kernel.CloseAllConnections()
-		var cfg []byte
-		if cfg, err = c.compileLocked(); err == nil {
-			err = c.kernel.Reload(cfg)
-			if err == nil {
-				c.reapplySelectedNodeLocked()
-			}
+		if err != nil {
+			c.lastError = err.Error()
+		} else {
+			c.lastError = ""
 		}
-	}
-	if err != nil {
-		c.lastError = err.Error()
+		c.saveRuntimeStateLocked()
 	} else {
+		// In TUN mode, mihomo's auto-detect-interface handles physical transitions
+		// natively; reloading or closing connections breaks every live stream.
 		c.lastError = ""
 	}
-	c.saveRuntimeStateLocked()
 	snap := c.snapshotLocked()
 	c.mu.Unlock()
 	c.notify(snap)

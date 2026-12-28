@@ -154,11 +154,11 @@ func (m *MihomoKernel) closeAllLocked() int {
 	return len(toClose)
 }
 
-// FlushDNS clears mihomo's DNS cache and Fake-IP mapping table.
+// FlushDNS clears mihomo's DNS response cache while preserving active Fake-IP
+// mappings so browsers and apps holding 198.18.x.x addresses are not dropped.
 func (m *MihomoKernel) FlushDNS() {
 	defer func() { _ = recover() }()
 	resolver.ClearCache()
-	_ = resolver.FlushFakeIP()
 }
 
 func (m *MihomoKernel) SelectProxy(group, name string) error {
