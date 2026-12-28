@@ -19,7 +19,6 @@ const (
 )
 
 type persistedUpdateConfig struct {
-	CustomFeedURL    string         `json:"customFeedUrl,omitempty"`
 	AutoCheck        *bool          `json:"autoCheck,omitempty"`
 	MigratedFeedURL  string         `json:"migratedFeedUrl,omitempty"`
 	MigratedFrom     string         `json:"migratedFrom,omitempty"`
@@ -62,10 +61,15 @@ func (c *Controller) saveUpdateConfigLocked() {
 	}
 }
 
-func (c *Controller) resolveUpdateSourceLocked(defaultFeedURL string) (feedURL string, fallbacks []string, source string) {
-	if custom := strings.TrimSpace(c.updateCfg.CustomFeedURL); custom != "" {
-		return custom, dedupeBases(custom, c.updateCfg.FallbackFeedURLs), "custom"
-	}
+func (c *Controller) resetBackendUpdateStateLocked() {
+	c.updateCfg.MigratedFeedURL = ""
+	c.updateCfg.MigratedFrom = ""
+	c.updateCfg.FallbackFeedURLs = nil
+	c.updateCfg.LastResult = nil
+	c.saveUpdateConfigLocked()
+}
+
+func (c *Controller) resolveUpdateSourceLocked() (feedURL string, fallbacks []string, source string) {
 	if backendFeed := strings.TrimSpace(c.account.ClientUpdate.FeedURL); backendFeed != "" {
 		resolved := backendFeed
 		if c.updateCfg.MigratedFeedURL != "" && strings.EqualFold(c.updateCfg.MigratedFrom, backendFeed) {
@@ -74,9 +78,6 @@ func (c *Controller) resolveUpdateSourceLocked(defaultFeedURL string) (feedURL s
 		fbs := dedupeBases(resolved, c.updateCfg.FallbackFeedURLs, c.account.ClientUpdate.FallbackFeedURLs, []string{backendFeed})
 		return resolved, fbs, "backend"
 	}
-	if def := strings.TrimSpace(defaultFeedURL); def != "" {
-		return def, dedupeBases(def, c.updateCfg.FallbackFeedURLs), "default"
-	}
 	if strings.TrimSpace(c.account.ClientUpdate.LatestVersion) != "" || strings.TrimSpace(c.account.ClientUpdate.MinVersion) != "" {
 		return "", nil, "inline"
 	}
@@ -84,16 +85,15 @@ func (c *Controller) resolveUpdateSourceLocked(defaultFeedURL string) (feedURL s
 }
 
 func (c *Controller) hasAnyUpdateSourceLocked() bool {
-	feedURL, _, src := c.resolveUpdateSourceLocked("")
+	feedURL, _, src := c.resolveUpdateSourceLocked()
 	return feedURL != "" || src == "inline"
 }
 
 func (c *Controller) updateInfoLocked() *v1.UpdateInfo {
 	autoCheck := c.autoCheckEnabledLocked()
-	feedURL, _, source := c.resolveUpdateSourceLocked("")
+	feedURL, _, source := c.resolveUpdateSourceLocked()
 	if c.updateCfg.LastResult != nil {
 		copyInfo := *c.updateCfg.LastResult
-		copyInfo.CustomFeedURL = c.updateCfg.CustomFeedURL
 		copyInfo.AutoCheck = autoCheck
 		if copyInfo.FeedURL == "" {
 			copyInfo.FeedURL = feedURL
@@ -107,7 +107,6 @@ func (c *Controller) updateInfoLocked() *v1.UpdateInfo {
 		Status:         v1.UpdateUnconfigured,
 		CurrentVersion: CoreVersion,
 		FeedURL:        feedURL,
-		CustomFeedURL:  c.updateCfg.CustomFeedURL,
 		Source:         source,
 		AutoCheck:      autoCheck,
 	}
@@ -151,8 +150,7 @@ func (c *Controller) startUpdateLoop(ctx context.Context) {
 	}()
 }
 
-// CheckUpdate checks the dynamically resolved update source (user custom override
-// -> backend-advertised feed -> caller default feed -> backend inline metadata).
+// CheckUpdate checks the update metadata supplied exclusively by the signed-in backend runtime JSON.
 func (c *Controller) CheckUpdate(ctx context.Context, p v1.CheckUpdateParams) (v1.UpdateInfo, error) {
 	currentVer := strings.TrimSpace(p.CurrentVersion)
 	if currentVer == "" {
@@ -160,8 +158,7 @@ func (c *Controller) CheckUpdate(ctx context.Context, p v1.CheckUpdateParams) (v
 	}
 
 	c.mu.Lock()
-	feedURL, fallbacks, source := c.resolveUpdateSourceLocked(p.DefaultFeedURL)
-	customFeed := c.updateCfg.CustomFeedURL
+	feedURL, fallbacks, source := c.resolveUpdateSourceLocked()
 	autoCheck := c.autoCheckEnabledLocked()
 	inline := c.account.ClientUpdate
 	backendFeed := strings.TrimSpace(inline.FeedURL)
@@ -178,7 +175,6 @@ func (c *Controller) CheckUpdate(ctx context.Context, p v1.CheckUpdateParams) (v
 		cached.CheckedAtUnix > 0 &&
 		time.Now().Unix()-cached.CheckedAtUnix < int64(updateCacheTTL.Seconds()) {
 		out := *cached
-		out.CustomFeedURL = customFeed
 		out.AutoCheck = autoCheck
 		c.mu.Unlock()
 		return out, nil
@@ -191,7 +187,6 @@ func (c *Controller) CheckUpdate(ctx context.Context, p v1.CheckUpdateParams) (v
 		FeedURL:             feedURL,
 		FallbackFeedURLs:    fallbacks,
 		Source:              source,
-		CustomFeedURL:       customFeed,
 		AutoCheck:           autoCheck,
 		ProxyURL:            proxyURL,
 		InlineLatestVersion: inline.LatestVersion,
@@ -201,16 +196,11 @@ func (c *Controller) CheckUpdate(ctx context.Context, p v1.CheckUpdateParams) (v
 	})
 
 	c.mu.Lock()
-	if res.MigratedFeedURL != "" {
-		if source == "backend" && backendFeed != "" {
-			c.updateCfg.MigratedFrom = backendFeed
-			c.updateCfg.MigratedFeedURL = res.MigratedFeedURL
-		} else if source == "custom" {
-			c.updateCfg.CustomFeedURL = res.MigratedFeedURL
-			res.Info.CustomFeedURL = res.MigratedFeedURL
-		}
+	if res.MigratedFeedURL != "" && source == "backend" && backendFeed != "" {
+		c.updateCfg.MigratedFrom = backendFeed
+		c.updateCfg.MigratedFeedURL = res.MigratedFeedURL
 	}
-	if len(res.FallbackFeedURLs) > 0 && source != "default" {
+	if len(res.FallbackFeedURLs) > 0 {
 		c.updateCfg.FallbackFeedURLs = dedupeBases(res.Info.FeedURL, res.FallbackFeedURLs)
 	}
 	infoCopy := res.Info
@@ -222,31 +212,9 @@ func (c *Controller) CheckUpdate(ctx context.Context, p v1.CheckUpdateParams) (v
 	return res.Info, nil
 }
 
-// SetUpdateConfig updates the optional custom feed override and automatic-check toggle.
+// SetUpdateConfig updates the automatic update check preference.
 func (c *Controller) SetUpdateConfig(p v1.SetUpdateConfigParams) (v1.UpdateInfo, error) {
-	allowInsecure := os.Getenv("CHAKA_ALLOW_INSECURE_UPDATE_FEED") == "1"
-
-	var nextFeed *string
-	if p.FeedURL != nil {
-		trimmed := strings.TrimSpace(*p.FeedURL)
-		if trimmed == "" {
-			empty := ""
-			nextFeed = &empty
-		} else {
-			valid, err := updater.ValidateHTTPSURL(trimmed, allowInsecure)
-			if err != nil {
-				return v1.UpdateInfo{}, err
-			}
-			nextFeed = &valid
-		}
-	}
-
 	c.mu.Lock()
-	if nextFeed != nil && *nextFeed != c.updateCfg.CustomFeedURL {
-		c.updateCfg.CustomFeedURL = *nextFeed
-		c.updateCfg.FallbackFeedURLs = nil
-		c.updateCfg.LastResult = nil
-	}
 	if p.AutoCheck != nil {
 		val := *p.AutoCheck
 		c.updateCfg.AutoCheck = &val

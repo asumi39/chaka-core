@@ -60,8 +60,7 @@ type CheckRequest struct {
 	Platform            string
 	FeedURL             string
 	FallbackFeedURLs    []string
-	Source              string // custom | backend | default | inline | none
-	CustomFeedURL       string
+	Source              string // backend | inline | none
 	AutoCheck           bool
 	ProxyURL            string
 	InlineLatestVersion string
@@ -432,7 +431,6 @@ func (c *Client) Check(ctx context.Context, req CheckRequest) CheckResult {
 		Status:         v1.UpdateUnconfigured,
 		CurrentVersion: strings.TrimSpace(req.CurrentVersion),
 		FeedURL:        strings.TrimSpace(req.FeedURL),
-		CustomFeedURL:  strings.TrimSpace(req.CustomFeedURL),
 		Source:         source,
 		AutoCheck:      req.AutoCheck,
 		CheckedAtUnix:  time.Now().Unix(),

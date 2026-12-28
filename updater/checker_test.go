@@ -66,7 +66,7 @@ func TestChakaManifestPlatformAndRequiredFloor(t *testing.T) {
 		CurrentVersion: "0.2.0",
 		Platform:       "darwin-arm64",
 		FeedURL:        srv.URL,
-		Source:         "custom",
+		Source:         "backend",
 		AutoCheck:      true,
 	})
 	if res.Info.Status != v1.UpdateRequired {

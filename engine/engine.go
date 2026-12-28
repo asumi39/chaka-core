@@ -904,6 +904,7 @@ func (c *Controller) UnbindAccount() v1.StateSnapshot {
 	c.groups = nil
 	c.selectedNode = ""
 	c.lastError = ""
+	c.resetBackendUpdateStateLocked()
 	if c.dataDir != "" {
 		_ = os.Remove(c.accountPath())
 		_ = os.Remove(c.baseYAMLPath())

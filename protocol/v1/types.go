@@ -160,8 +160,7 @@ type UpdateInfo struct {
 	ReleaseNotes   string `json:"releaseNotes,omitempty"`
 	SHA256         string `json:"sha256,omitempty"`
 	FeedURL        string `json:"feedUrl,omitempty"`
-	CustomFeedURL  string `json:"customFeedUrl,omitempty"`
-	Source         string `json:"source,omitempty"` // custom | backend | default | inline | none
+	Source         string `json:"source,omitempty"` // backend | inline | none
 	AutoCheck      bool   `json:"autoCheck"`
 	CheckedAtUnix  int64  `json:"checkedAtUnix,omitempty"`
 	Error          string `json:"error,omitempty"`
@@ -251,13 +250,11 @@ type TailnetOptionsParams struct {
 type CheckUpdateParams struct {
 	CurrentVersion string `json:"currentVersion,omitempty"`
 	Platform       string `json:"platform,omitempty"`
-	DefaultFeedURL string `json:"defaultFeedUrl,omitempty"`
 	Force          bool   `json:"force,omitempty"`
 }
 
 type SetUpdateConfigParams struct {
-	FeedURL   *string `json:"feedUrl,omitempty"`
-	AutoCheck *bool   `json:"autoCheck,omitempty"`
+	AutoCheck *bool `json:"autoCheck,omitempty"`
 }
 
 type DiagResult struct {

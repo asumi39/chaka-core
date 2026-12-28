@@ -12,43 +12,60 @@ import (
 	v1 "github.com/asumi39/chaka-core/protocol/v1"
 )
 
-func TestUpdateSourcePriorityCustomOverrideAndCache(t *testing.T) {
-	t.Setenv("CHAKA_ALLOW_INSECURE_UPDATE_FEED", "1")
-
+func TestBackendUpdateFeedCacheAutoCheckAndUnbindReset(t *testing.T) {
 	calls := 0
-	customSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	feedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
 		_, _ = w.Write([]byte(`{"latest_version":"0.4.0","min_version":"0.3.0","download_url":"https://example.com/0.4.0.dmg"}`))
 	}))
-	defer customSrv.Close()
+	defer feedSrv.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sub/tokupd123456/chaka/bootstrap":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"api_version": "1.0",
+				"user": {"code": "alice", "quota": {}, "daily_traffic": []},
+				"nodes": [{"name":"🇺🇸DR-Hysteria2","region":"us","tier":"direct","protocol":"hysteria2","title":"Hysteria2"}],
+				"config": {"etag": "\"v1\"", "update_interval_secs": 3600},
+				"runtime": {
+					"brand": "Chaka",
+					"update": {"feed_url": "` + feedSrv.URL + `/update.json"}
+				}
+			}`))
+		case "/sub/tokupd123456/chaka/config":
+			w.Header().Set("ETag", `"v1"`)
+			_, _ = w.Write([]byte("proxies:\n  - { name: \"🇺🇸DR-Hysteria2\", type: hysteria2, server: edge1.example.com, port: 443 }\nproxy-groups:\n  - { name: PROXY, type: select, proxies: [\"🇺🇸DR-Hysteria2\", DIRECT] }\nrules:\n  - MATCH,PROXY\n"))
+		}
+	}))
+	defer srv.Close()
 
 	dir := t.TempDir()
-	ctrl, err := NewController(Options{
-		DataDir: dir,
-		Kernel:  NewStubKernel(),
-	})
+	ctrl, err := NewController(Options{DataDir: dir, Kernel: NewStubKernel()})
 	if err != nil {
 		t.Fatalf("NewController: %v", err)
 	}
 
-	// Unconfigured by default -> no network calls
+	// Unconfigured before sign-in -> no network calls
 	info0, err := ctrl.CheckUpdate(context.Background(), v1.CheckUpdateParams{Force: true})
 	if err != nil || info0.Status != v1.UpdateUnconfigured || calls != 0 {
 		t.Fatalf("expected unconfigured with 0 calls, got %+v err=%v calls=%d", info0, err, calls)
 	}
 
-	// Set custom feed override
-	feed := customSrv.URL + "/update.json"
-	auto := true
-	cfgInfo, err := ctrl.SetUpdateConfig(v1.SetUpdateConfigParams{FeedURL: &feed, AutoCheck: &auto})
-	if err != nil || cfgInfo.CustomFeedURL != feed || cfgInfo.Source != "custom" {
-		t.Fatalf("SetUpdateConfig failed: %+v err=%v", cfgInfo, err)
+	// Disable auto-check so BindAccount doesn't race the explicit check below
+	autoOff := false
+	if _, err := ctrl.SetUpdateConfig(v1.SetUpdateConfigParams{AutoCheck: &autoOff}); err != nil {
+		t.Fatalf("SetUpdateConfig failed: %v", err)
+	}
+	if _, err := ctrl.BindAccount(context.Background(), srv.URL+"/sub/tokupd123456"); err != nil {
+		t.Fatalf("BindAccount failed: %v", err)
 	}
 
-	// Force check fetches manifest and persists update_config.json
+	// Force check fetches backend-advertised manifest and persists update_config.json
 	info1, err := ctrl.CheckUpdate(context.Background(), v1.CheckUpdateParams{CurrentVersion: "0.2.0", Force: true})
-	if err != nil || info1.Status != v1.UpdateRequired || calls != 1 {
-		t.Fatalf("expected update_required with 1 call, got %+v err=%v calls=%d", info1, err, calls)
+	if err != nil || info1.Status != v1.UpdateRequired || info1.Source != "backend" || calls != 1 {
+		t.Fatalf("expected backend update_required with 1 call, got %+v err=%v calls=%d", info1, err, calls)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "update_config.json")); err != nil {
 		t.Fatalf("expected update_config.json persisted: %v", err)
@@ -60,15 +77,14 @@ func TestUpdateSourcePriorityCustomOverrideAndCache(t *testing.T) {
 		t.Fatalf("expected cached response with still 1 call, got %+v err=%v calls=%d", info2, err, calls)
 	}
 
-	// Snapshot includes Update field
-	snap := ctrl.Snapshot()
-	if snap.Update == nil || snap.Update.Status != v1.UpdateRequired {
-		t.Fatalf("expected snapshot.Update populated, got %+v", snap.Update)
+	// UnbindAccount clears backend update state while keeping AutoCheck preference
+	afterUnbind := ctrl.UnbindAccount()
+	if afterUnbind.Update == nil || afterUnbind.Update.Status != v1.UpdateUnconfigured || afterUnbind.Update.Source != "none" || afterUnbind.Update.AutoCheck {
+		t.Fatalf("expected unconfigured update state keeping autoCheck=false after unbind, got %+v", afterUnbind.Update)
 	}
 }
 
 func TestLiveRuntimeJSONSyncUpdatesSettingsAndMinVersion(t *testing.T) {
-	t.Setenv("CHAKA_ALLOW_INSECURE_UPDATE_FEED", "1")
 	stage := 1
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -133,7 +149,6 @@ func TestLiveRuntimeJSONSyncUpdatesSettingsAndMinVersion(t *testing.T) {
 		t.Fatalf("unexpected updated runtime fields: %+v", snap2.Account)
 	}
 
-	// Async forced update check picks up the new min_version automatically.
 	var last *v1.UpdateInfo
 	for i := 0; i < 40; i++ {
 		last = ctrl.Snapshot().Update
