@@ -13,29 +13,17 @@ import (
 	"github.com/metacubex/mihomo/adapter/outboundgroup"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/dns"
 	"github.com/metacubex/mihomo/hub"
 	"github.com/metacubex/mihomo/hub/executor"
+	"github.com/metacubex/mihomo/hub/route"
+	"github.com/metacubex/mihomo/listener"
 	"github.com/metacubex/mihomo/tunnel"
 	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
 // MihomoVersion identifies the pinned embedded MetaCubeX/mihomo core.
 const MihomoVersion = "v1.19.36"
-
-// idleShutdownYAML clears active listeners (external-controller, mixed-port, DNS, TUN)
-// before executor.Shutdown() because Shutdown alone leaves those listeners bound.
-var idleShutdownYAML = []byte(`mode: rule
-mixed-port: 0
-external-controller: ""
-dns:
-  enable: false
-tun:
-  enable: false
-proxies: []
-proxy-groups: []
-rules:
-  - MATCH,DIRECT
-`)
 
 // MihomoKernel embeds MetaCubeX/mihomo directly with gVisor TUN and native
 // type: tailscale + ts:// MagicDNS support (requires build tag `with_gvisor`).
@@ -121,9 +109,7 @@ func (m *MihomoKernel) Stop() (err error) {
 		}
 	}()
 	_ = m.closeAllLocked()
-	if idleCfg, parseErr := executor.ParseWithBytes(idleShutdownYAML); parseErr == nil {
-		hub.ApplyConfig(idleCfg)
-	}
+	releaseListeners()
 	executor.Shutdown()
 	m.running = false
 	return nil
@@ -213,4 +199,16 @@ func (m *MihomoKernel) Delay(name, url string) (int, error) {
 		return 0, err
 	}
 	return int(delay), nil
+}
+
+// releaseListeners closes the listeners executor.Shutdown() leaves bound
+// (external-controller, DNS, HTTP/SOCKS/mixed) without touching mihomo's
+// global log level (which races with in-flight proxy goroutines).
+func releaseListeners() {
+	defer func() { _ = recover() }()
+	route.ReCreateServer(&route.Config{})
+	dns.ReCreateServer("", nil, nil)
+	listener.ReCreateHTTP(0, tunnel.Tunnel)
+	listener.ReCreateSocks(0, tunnel.Tunnel)
+	listener.ReCreateMixed(0, tunnel.Tunnel)
 }
