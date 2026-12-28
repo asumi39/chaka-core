@@ -47,7 +47,7 @@ func TestManagerMutualExclusionAndIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AddEmbedded Home failed: %v", err)
 	}
-	lab, err := mgr.AddEmbedded(v1.AddEmbeddedTailnetParams{Name: "Lab", ControlURL: "https://hs.example.com"})
+	lab, err := mgr.AddEmbedded(v1.AddEmbeddedTailnetParams{Name: "Lab"})
 	if err != nil {
 		t.Fatalf("AddEmbedded Lab failed: %v", err)
 	}

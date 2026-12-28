@@ -137,6 +137,7 @@ type TailnetProfile struct {
 	Active                 bool          `json:"active"`
 	AuthURL                string        `json:"authUrl,omitempty"`
 	Status                 string        `json:"status,omitempty"` // idle | starting | needs_auth | connected | error
+	Error                  string        `json:"error,omitempty"`
 }
 
 // StateSnapshot is the single source of truth rendered by all UI clients.
@@ -185,6 +186,15 @@ type TailnetListResult struct {
 	SystemAvailable bool             `json:"systemAvailable"`
 	ActiveID        string           `json:"activeId,omitempty"`
 	Profiles        []TailnetProfile `json:"profiles"`
+}
+
+type StartTailnetLoginParams struct {
+	Name                   string   `json:"name,omitempty"`
+	Hostname               string   `json:"hostname,omitempty"`
+	AcceptRoutes           bool     `json:"acceptRoutes"`
+	ExitNode               string   `json:"exitNode,omitempty"`
+	ExitNodeAllowLanAccess bool     `json:"exitNodeAllowLanAccess,omitempty"`
+	SubnetRoutes           []string `json:"subnetRoutes,omitempty"`
 }
 
 type AddEmbeddedTailnetParams struct {

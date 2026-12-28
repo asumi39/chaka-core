@@ -12,6 +12,7 @@ import (
 	"time"
 
 	v1 "github.com/asumi39/chaka-core/protocol/v1"
+	"github.com/asumi39/chaka-core/tailscale"
 )
 
 const testBaseYAML = `
@@ -213,4 +214,73 @@ func TestSelectNodeFastModeSwitchAndReloadRollback(t *testing.T) {
 		t.Fatalf("expected canceled probes to return -1, got %v", rep.Delays)
 	}
 	_ = time.Second
+}
+
+type mockEngineLoginDriver struct {
+	authURL     string
+	tailnetName string
+	ips         []string
+	completeCh  chan struct{}
+}
+
+func (d *mockEngineLoginDriver) RunInteractiveLogin(ctx context.Context, _ tailscale.LoginRequest, cb tailscale.LoginCallbacks) (tailscale.LoginResult, error) {
+	if cb.OnAuthURL != nil {
+		cb.OnAuthURL(d.authURL)
+	}
+	select {
+	case <-d.completeCh:
+		return tailscale.LoginResult{TailnetName: d.tailnetName, IPs: d.ips}, nil
+	case <-ctx.Done():
+		return tailscale.LoginResult{}, ctx.Err()
+	}
+}
+
+func TestStartTailnetLoginAutoActivatesAndReloadsKernel(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "base.yaml"), []byte(testBaseYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	k := NewStubKernel()
+	sp := &mockSysProxy{}
+	ctrl, err := NewController(Options{DataDir: dir, Kernel: k, SysProxy: sp})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ctrl.Connect(); err != nil {
+		t.Fatal(err)
+	}
+
+	drv := &mockEngineLoginDriver{
+		authURL:     "https://login.tailscale.com/a/engine123",
+		tailnetName: "work.ts.net",
+		ips:         []string{"100.64.0.99"},
+		completeCh:  make(chan struct{}),
+	}
+	ctrl.SetTailnetLoginDriver(drv)
+
+	reloadsBefore := k.reloadCount
+	prof, err := ctrl.StartTailnetLogin(context.Background(), v1.StartTailnetLoginParams{AcceptRoutes: true})
+	if err != nil {
+		t.Fatalf("StartTailnetLogin failed: %v", err)
+	}
+	if prof.Status != "needs_auth" || prof.AuthURL != drv.authURL {
+		t.Fatalf("unexpected pending profile: %+v", prof)
+	}
+
+	close(drv.completeCh)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		snap := ctrl.Snapshot()
+		if snap.ActiveTailnetID == prof.ID {
+			if k.reloadCount <= reloadsBefore {
+				t.Fatalf("expected kernel reload after auto-activation")
+			}
+			if snap.Tailnets[0].Name != "work.ts.net" {
+				t.Fatalf("expected auto-named work.ts.net, got %q", snap.Tailnets[0].Name)
+			}
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for auto-activation of %s, snap=%+v", prof.ID, ctrl.Snapshot())
 }

@@ -122,6 +122,26 @@ func (s *Server) Dispatch(ctx context.Context, raw []byte) (resp v1.Response) {
 			return errResp(req.ID, "tailnet_add_failed", err.Error())
 		}
 		return ok(prof)
+	case "tailnet.startLogin":
+		var p v1.StartTailnetLoginParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return errResp(req.ID, "bad_params", err.Error())
+		}
+		prof, err := s.ctrl.StartTailnetLogin(ctx, p)
+		if err != nil {
+			return errResp(req.ID, "tailnet_login_failed", err.Error())
+		}
+		return ok(prof)
+	case "tailnet.cancelLogin":
+		var p v1.TailnetIDParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return errResp(req.ID, "bad_params", err.Error())
+		}
+		snap, err := s.ctrl.CancelTailnetLogin(p.ID)
+		if err != nil {
+			return errResp(req.ID, "tailnet_cancel_failed", err.Error())
+		}
+		return ok(snap)
 	case "tailnet.remove":
 		var p v1.TailnetIDParams
 		if err := decodeParams(req.Params, &p); err != nil {

@@ -3,6 +3,7 @@
 package tailscale
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/asumi39/chaka-core/overlay"
 	v1 "github.com/asumi39/chaka-core/protocol/v1"
@@ -27,6 +29,17 @@ type persistedProfile struct {
 	ExitNode               string   `json:"exitNode,omitempty"`
 	ExitNodeAllowLanAccess bool     `json:"exitNodeAllowLanAccess,omitempty"`
 	SubnetRoutes           []string `json:"subnetRoutes,omitempty"`
+	IPs                    []string `json:"ips,omitempty"`
+	Authenticated          bool     `json:"authenticated,omitempty"`
+}
+
+type loginSession struct {
+	cancel   context.CancelFunc
+	done     chan struct{}
+	status   string
+	authURL  string
+	errMsg   string
+	autoName bool
 }
 
 // Manager enforces at most one active Tailnet across both drivers.
@@ -36,6 +49,8 @@ type Manager struct {
 	profiles []persistedProfile
 	activeID string
 	system   *SystemDriver
+	driver   LoginDriver
+	logins   map[string]*loginSession
 }
 
 // NewManager loads persisted embedded profiles under dataDir.
@@ -46,6 +61,8 @@ func NewManager(dataDir string, sys *SystemDriver) (*Manager, error) {
 	m := &Manager{
 		dataDir: dataDir,
 		system:  sys,
+		driver:  defaultLoginDriver(),
+		logins:  map[string]*loginSession{},
 	}
 	if dataDir != "" {
 		if err := os.MkdirAll(filepath.Join(dataDir, "tailnets"), 0o700); err != nil {
@@ -69,6 +86,34 @@ func (m *Manager) stateDir(id string) string {
 	return filepath.Join(m.dataDir, "tailnets", id)
 }
 
+// SetLoginDriver overrides the interactive OAuth login driver (used by tests).
+func (m *Manager) SetLoginDriver(d LoginDriver) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if d == nil {
+		m.driver = defaultLoginDriver()
+		return
+	}
+	m.driver = d
+}
+
+// Close cancels all in-progress interactive login sessions cleanly.
+func (m *Manager) Close() {
+	m.mu.Lock()
+	sessions := make([]*loginSession, 0, len(m.logins))
+	for _, s := range m.logins {
+		s.cancel()
+		sessions = append(sessions, s)
+	}
+	m.mu.Unlock()
+	for _, s := range sessions {
+		select {
+		case <-s.done:
+		case <-time.After(3 * time.Second):
+		}
+	}
+}
+
 func (m *Manager) loadLocked() error {
 	raw, err := os.ReadFile(m.storePath())
 	if os.IsNotExist(err) {
@@ -83,6 +128,18 @@ func (m *Manager) loadLocked() error {
 	}
 	if err := json.Unmarshal(raw, &disk); err != nil {
 		return fmt.Errorf("tailscale: parse store: %w", err)
+	}
+	for i := range disk.Profiles {
+		p := &disk.Profiles[i]
+		if !p.Authenticated {
+			if strings.TrimSpace(p.AuthKey) != "" {
+				p.Authenticated = true
+			} else if m.dataDir != "" {
+				if _, statErr := os.Stat(filepath.Join(m.stateDir(p.ID), "tailscaled.state")); statErr == nil {
+					p.Authenticated = true
+				}
+			}
+		}
 	}
 	m.profiles = disk.Profiles
 	m.activeID = disk.ActiveID
@@ -138,26 +195,31 @@ func (m *Manager) saveLocked() error {
 	return nil
 }
 
-// AddEmbedded creates an isolated embedded tsnet profile.
+// AddEmbedded creates an isolated embedded tsnet profile using official Tailscale.
 func (m *Manager) AddEmbedded(p v1.AddEmbeddedTailnetParams) (v1.TailnetProfile, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if err := ValidateOfficialControlURL(p.ControlURL); err != nil {
+		return v1.TailnetProfile{}, err
+	}
 	name := strings.TrimSpace(p.Name)
 	if name == "" {
 		return v1.TailnetProfile{}, fmt.Errorf("tailnet name is required")
 	}
+	authKey := strings.TrimSpace(p.AuthKey)
 	id := newProfileID(name)
 	rec := persistedProfile{
 		ID:                     id,
 		Name:                   name,
 		Hostname:               strings.TrimSpace(p.Hostname),
-		AuthKey:                strings.TrimSpace(p.AuthKey),
-		ControlURL:             strings.TrimSpace(p.ControlURL),
+		AuthKey:                authKey,
+		ControlURL:             "",
 		AcceptRoutes:           p.AcceptRoutes,
 		ExitNode:               strings.TrimSpace(p.ExitNode),
 		ExitNodeAllowLanAccess: p.ExitNodeAllowLanAccess,
 		SubnetRoutes:           slices.Clone(p.SubnetRoutes),
+		Authenticated:          authKey != "",
 	}
 	if m.dataDir != "" {
 		if err := os.MkdirAll(m.stateDir(id), 0o700); err != nil {
@@ -168,14 +230,250 @@ func (m *Manager) AddEmbedded(p v1.AddEmbeddedTailnetParams) (v1.TailnetProfile,
 	if err := m.saveLocked(); err != nil {
 		return v1.TailnetProfile{}, err
 	}
-	return m.toPublic(rec), nil
+	return m.toPublicLocked(rec), nil
+}
+
+// StartOAuthLogin creates a profile and runs interactive official Tailscale browser OAuth.
+// It waits up to 15s for the auth URL (or immediate completion/failure) before returning.
+func (m *Manager) StartOAuthLogin(
+	ctx context.Context,
+	p v1.StartTailnetLoginParams,
+	proxyAddr string,
+	onUpdate func(),
+	onComplete func(profileID string, err error),
+) (v1.TailnetProfile, error) {
+	m.mu.Lock()
+	rawName := strings.TrimSpace(p.Name)
+	autoName := false
+	name := rawName
+	if name == "" {
+		name = "Tailscale"
+		autoName = true
+	}
+	id := newProfileID(name)
+	hostname := strings.TrimSpace(p.Hostname)
+	if hostname == "" {
+		hostname = "chaka"
+		for _, existing := range m.profiles {
+			if strings.EqualFold(existing.Hostname, "chaka") {
+				parts := strings.Split(id, "-")
+				hostname = "chaka-" + parts[len(parts)-1]
+				break
+			}
+		}
+	}
+	rec := persistedProfile{
+		ID:                     id,
+		Name:                   name,
+		Hostname:               hostname,
+		ControlURL:             "",
+		AcceptRoutes:           p.AcceptRoutes,
+		ExitNode:               strings.TrimSpace(p.ExitNode),
+		ExitNodeAllowLanAccess: p.ExitNodeAllowLanAccess,
+		SubnetRoutes:           slices.Clone(p.SubnetRoutes),
+		Authenticated:          false,
+	}
+	stateDir := m.stateDir(id)
+	if m.dataDir != "" {
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			m.mu.Unlock()
+			return v1.TailnetProfile{}, fmt.Errorf("tailscale: create state dir: %w", err)
+		}
+	}
+	m.profiles = append(m.profiles, rec)
+	if err := m.saveLocked(); err != nil {
+		m.profiles = slices.DeleteFunc(m.profiles, func(pr persistedProfile) bool { return pr.ID == id })
+		m.mu.Unlock()
+		return v1.TailnetProfile{}, err
+	}
+
+	loginCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	sess := &loginSession{
+		cancel:   cancel,
+		done:     make(chan struct{}),
+		status:   "starting",
+		autoName: autoName,
+	}
+	m.logins[id] = sess
+	driver := m.driver
+	m.mu.Unlock()
+
+	ready := make(chan struct{})
+	var readyOnce sync.Once
+	signalReady := func() { readyOnce.Do(func() { close(ready) }) }
+
+	go func() {
+		defer close(sess.done)
+		defer cancel()
+		defer signalReady()
+
+		res, err := driver.RunInteractiveLogin(loginCtx, LoginRequest{
+			ProfileID: id,
+			StateDir:  stateDir,
+			Hostname:  hostname,
+			ProxyAddr: proxyAddr,
+		}, LoginCallbacks{
+			OnAuthURL: func(u string) {
+				m.mu.Lock()
+				if cur, ok := m.logins[id]; ok && cur == sess {
+					cur.authURL = u
+					cur.status = "needs_auth"
+					cur.errMsg = ""
+				}
+				m.mu.Unlock()
+				signalReady()
+				if onUpdate != nil {
+					onUpdate()
+				}
+			},
+			OnStatus: func(status string) {
+				m.mu.Lock()
+				if cur, ok := m.logins[id]; ok && cur == sess {
+					cur.status = status
+				}
+				m.mu.Unlock()
+				if onUpdate != nil {
+					onUpdate()
+				}
+			},
+		})
+
+		if err == nil {
+			m.mu.Lock()
+			found := false
+			if idx := slices.IndexFunc(m.profiles, func(pr persistedProfile) bool { return pr.ID == id }); idx >= 0 {
+				found = true
+				prof := &m.profiles[idx]
+				prof.Authenticated = true
+				prof.IPs = slices.Clone(res.IPs)
+				if sess.autoName && strings.TrimSpace(res.TailnetName) != "" {
+					prof.Name = strings.TrimSpace(res.TailnetName)
+				}
+				if cur, ok := m.logins[id]; ok && cur == sess {
+					delete(m.logins, id)
+				}
+				_ = m.saveLocked()
+			}
+			m.mu.Unlock()
+			if found && onComplete != nil {
+				onComplete(id, nil)
+			}
+			return
+		}
+
+		// Explicit cancellation is cleaned up by CancelOAuthLogin / Remove.
+		if loginCtx.Err() == context.Canceled {
+			return
+		}
+
+		m.mu.Lock()
+		if cur, ok := m.logins[id]; ok && cur == sess {
+			cur.status = "error"
+			cur.errMsg = err.Error()
+		}
+		m.mu.Unlock()
+		if onComplete != nil {
+			onComplete(id, err)
+		}
+	}()
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer waitCancel()
+	select {
+	case <-ready:
+	case <-waitCtx.Done():
+	}
+
+	m.mu.Lock()
+	idx := slices.IndexFunc(m.profiles, func(pr persistedProfile) bool { return pr.ID == id })
+	if idx < 0 {
+		m.mu.Unlock()
+		return v1.TailnetProfile{}, fmt.Errorf("tailnet login was canceled")
+	}
+	sessErr := ""
+	if cur, ok := m.logins[id]; ok && cur == sess && cur.status == "error" && !m.profiles[idx].Authenticated {
+		sessErr = cur.errMsg
+		delete(m.logins, id)
+		m.profiles = slices.Delete(m.profiles, idx, idx+1)
+		if m.activeID == id {
+			m.activeID = ""
+		}
+		_ = m.saveLocked()
+		m.mu.Unlock()
+		if m.dataDir != "" {
+			_ = os.RemoveAll(stateDir)
+		}
+		return v1.TailnetProfile{}, fmt.Errorf("%s", sessErr)
+	}
+	out := m.toPublicLocked(m.profiles[idx])
+	m.mu.Unlock()
+	return out, nil
+}
+
+// CancelOAuthLogin cancels an in-progress login and removes the profile if never authenticated.
+func (m *Manager) CancelOAuthLogin(id string) error {
+	m.mu.Lock()
+	sess, hasSess := m.logins[id]
+	if hasSess {
+		sess.cancel()
+	}
+	m.mu.Unlock()
+
+	if hasSess {
+		select {
+		case <-sess.done:
+		case <-time.After(3 * time.Second):
+		}
+	}
+
+	m.mu.Lock()
+	if cur, ok := m.logins[id]; ok && cur == sess {
+		delete(m.logins, id)
+	}
+	idx := slices.IndexFunc(m.profiles, func(pr persistedProfile) bool { return pr.ID == id })
+	shouldDelete := idx >= 0 && !m.profiles[idx].Authenticated
+	stateDir := ""
+	if shouldDelete {
+		m.profiles = slices.Delete(m.profiles, idx, idx+1)
+		if m.activeID == id {
+			m.activeID = ""
+		}
+		if m.dataDir != "" {
+			stateDir = m.stateDir(id)
+		}
+		if err := m.saveLocked(); err != nil {
+			m.mu.Unlock()
+			return err
+		}
+	}
+	m.mu.Unlock()
+
+	if stateDir != "" {
+		_ = os.RemoveAll(stateDir)
+	}
+	return nil
 }
 
 // Remove deletes an embedded profile and clears it if active.
 func (m *Manager) Remove(id string) error {
 	m.mu.Lock()
+	sess, hasSess := m.logins[id]
+	if hasSess {
+		sess.cancel()
+	}
+	m.mu.Unlock()
+
+	if hasSess {
+		select {
+		case <-sess.done:
+		case <-time.After(3 * time.Second):
+		}
+	}
+
+	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	delete(m.logins, id)
 	idx := slices.IndexFunc(m.profiles, func(p persistedProfile) bool { return p.ID == id })
 	if idx < 0 {
 		return fmt.Errorf("embedded tailnet %q not found", id)
@@ -215,7 +513,7 @@ func (m *Manager) SetOptions(opts v1.TailnetOptionsParams) (v1.TailnetProfile, e
 	if err := m.saveLocked(); err != nil {
 		return v1.TailnetProfile{}, err
 	}
-	return m.toPublic(*rec), nil
+	return m.toPublicLocked(*rec), nil
 }
 
 // List returns all embedded profiles plus desktop system profiles if tailscaled is present.
@@ -225,7 +523,7 @@ func (m *Manager) List() v1.TailnetListResult {
 
 	out := make([]v1.TailnetProfile, 0, len(m.profiles))
 	for _, rec := range m.profiles {
-		out = append(out, m.toPublic(rec))
+		out = append(out, m.toPublicLocked(rec))
 	}
 	sysAvail := m.system.Available()
 	if sysAvail {
@@ -250,6 +548,9 @@ func (m *Manager) Switch(id string) (*overlay.EmbeddedTailnet, error) {
 	defer m.mu.Unlock()
 
 	if idx := slices.IndexFunc(m.profiles, func(p persistedProfile) bool { return p.ID == id }); idx >= 0 {
+		if _, pending := m.logins[id]; pending && !m.profiles[idx].Authenticated {
+			return nil, fmt.Errorf("tailnet sign-in is still pending; complete browser authorization first")
+		}
 		m.activeID = id
 		if err := m.saveLocked(); err != nil {
 			return nil, err
@@ -322,24 +623,36 @@ func (m *Manager) StateDir(id string) string {
 	return m.stateDir(id)
 }
 
-func (m *Manager) toPublic(p persistedProfile) v1.TailnetProfile {
+func (m *Manager) toPublicLocked(p persistedProfile) v1.TailnetProfile {
 	status := "idle"
 	active := (p.ID == m.activeID)
 	if active {
 		status = "connected"
+	}
+	authURL := ""
+	errMsg := ""
+	if sess, ok := m.logins[p.ID]; ok {
+		if sess.status != "" {
+			status = sess.status
+		}
+		authURL = sess.authURL
+		errMsg = sess.errMsg
 	}
 	return v1.TailnetProfile{
 		ID:                     p.ID,
 		Name:                   p.Name,
 		Driver:                 v1.DriverEmbedded,
 		Hostname:               p.Hostname,
-		ControlURL:             p.ControlURL,
+		ControlURL:             "",
 		AcceptRoutes:           p.AcceptRoutes,
 		ExitNode:               p.ExitNode,
 		ExitNodeAllowLanAccess: p.ExitNodeAllowLanAccess,
 		SubnetRoutes:           slices.Clone(p.SubnetRoutes),
+		IPs:                    slices.Clone(p.IPs),
 		Active:                 active,
+		AuthURL:                authURL,
 		Status:                 status,
+		Error:                  errMsg,
 	}
 }
 

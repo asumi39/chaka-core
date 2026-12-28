@@ -980,6 +980,11 @@ func (c *Controller) ReconcileNetwork(ctx context.Context) (v1.StateSnapshot, er
 	return snap, err
 }
 
+// SetTailnetLoginDriver overrides the interactive OAuth login driver (used by tests).
+func (c *Controller) SetTailnetLoginDriver(d tailscale.LoginDriver) {
+	c.tsMgr.SetLoginDriver(d)
+}
+
 // TailnetList lists embedded + discovered desktop system Tailnet profiles.
 func (c *Controller) TailnetList() v1.TailnetListResult {
 	return c.tsMgr.List()
@@ -992,6 +997,42 @@ func (c *Controller) AddEmbeddedTailnet(p v1.AddEmbeddedTailnetParams) (v1.Tailn
 		c.notify(c.Snapshot())
 	}
 	return prof, err
+}
+
+// StartTailnetLogin initiates official Tailscale interactive browser OAuth sign-in.
+func (c *Controller) StartTailnetLogin(ctx context.Context, p v1.StartTailnetLoginParams) (v1.TailnetProfile, error) {
+	c.mu.Lock()
+	proxyAddr := ""
+	if c.connected && c.tunnelMode == v1.TunnelSystemProxy {
+		proxyAddr = fmt.Sprintf("127.0.0.1:%d", c.mixedPort)
+	}
+	c.mu.Unlock()
+
+	prof, err := c.tsMgr.StartOAuthLogin(
+		ctx,
+		p,
+		proxyAddr,
+		func() { c.notify(c.Snapshot()) },
+		func(profileID string, loginErr error) {
+			if loginErr == nil {
+				if _, swErr := c.SwitchTailnet(profileID); swErr != nil {
+					log.Printf("engine: auto-activate tailnet %s after OAuth failed: %v", profileID, swErr)
+				}
+				return
+			}
+			c.notify(c.Snapshot())
+		},
+	)
+	c.notify(c.Snapshot())
+	return prof, err
+}
+
+// CancelTailnetLogin cancels an in-progress interactive Tailscale sign-in.
+func (c *Controller) CancelTailnetLogin(id string) (v1.StateSnapshot, error) {
+	err := c.tsMgr.CancelOAuthLogin(id)
+	snap := c.Snapshot()
+	c.notify(snap)
+	return snap, err
 }
 
 // RemoveTailnet deletes an embedded profile and reloads if it had been active.

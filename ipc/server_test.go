@@ -11,6 +11,7 @@ import (
 
 	"github.com/asumi39/chaka-core/engine"
 	v1 "github.com/asumi39/chaka-core/protocol/v1"
+	"github.com/asumi39/chaka-core/tailscale"
 )
 
 func sendRPC(t *testing.T, conn net.Conn, id, method string, params any) v1.Response {
@@ -126,6 +127,77 @@ func TestUnixSocketRoundTrip(t *testing.T) {
 	_ = json.Unmarshal(rawSnap2, &snap2)
 	if snap2.ActiveTailnetID != "" {
 		t.Fatalf("expected cleared activeTailnetId, got %q", snap2.ActiveTailnetID)
+	}
+
+	cancel()
+	<-done
+}
+
+type mockIPCLoginDriver struct {
+	authURL string
+}
+
+func (d mockIPCLoginDriver) RunInteractiveLogin(ctx context.Context, _ tailscale.LoginRequest, cb tailscale.LoginCallbacks) (tailscale.LoginResult, error) {
+	if cb.OnAuthURL != nil {
+		cb.OnAuthURL(d.authURL)
+	}
+	<-ctx.Done()
+	return tailscale.LoginResult{}, ctx.Err()
+}
+
+func TestTailnetOAuthRPCRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "chaka.sock")
+	ctrl, err := engine.NewController(engine.Options{
+		DataDir: dir,
+		Kernel:  engine.NewStubKernel(),
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	ctrl.SetTailnetLoginDriver(mockIPCLoginDriver{authURL: "https://login.tailscale.com/a/ipc456"})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := NewServer(ctrl)
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.ListenUnix(ctx, sock)
+	}()
+
+	var conn net.Conn
+	for i := 0; i < 40; i++ {
+		conn, err = net.Dial("unix", sock)
+		if err == nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("dial unix socket failed: %v", err)
+	}
+	defer conn.Close()
+
+	startResp := sendRPC(t, conn, "1", "tailnet.startLogin", v1.StartTailnetLoginParams{AcceptRoutes: true})
+	if startResp.Error != nil {
+		t.Fatalf("tailnet.startLogin error: %+v", startResp.Error)
+	}
+	rawProf, _ := json.Marshal(startResp.Result)
+	var prof v1.TailnetProfile
+	_ = json.Unmarshal(rawProf, &prof)
+	if prof.ID == "" || prof.AuthURL != "https://login.tailscale.com/a/ipc456" || prof.Status != "needs_auth" {
+		t.Fatalf("unexpected startLogin profile: %+v", prof)
+	}
+
+	cancelResp := sendRPC(t, conn, "2", "tailnet.cancelLogin", v1.TailnetIDParams{ID: prof.ID})
+	if cancelResp.Error != nil {
+		t.Fatalf("tailnet.cancelLogin error: %+v", cancelResp.Error)
+	}
+	rawSnap, _ := json.Marshal(cancelResp.Result)
+	var snap v1.StateSnapshot
+	_ = json.Unmarshal(rawSnap, &snap)
+	if len(snap.Tailnets) != 0 {
+		t.Fatalf("expected canceled tailnet removed, got %+v", snap.Tailnets)
 	}
 
 	cancel()
