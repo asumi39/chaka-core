@@ -159,3 +159,57 @@ func TestLiveRuntimeJSONSyncUpdatesSettingsAndMinVersion(t *testing.T) {
 	}
 	t.Fatalf("expected async update check to observe min_version 0.3.0, got %+v", last)
 }
+
+func TestAnnouncementSyncAndClearOnRefresh(t *testing.T) {
+	stage := 1
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sub/tokann123456/chaka/bootstrap":
+			w.Header().Set("Content-Type", "application/json")
+			if stage == 1 {
+				_, _ = w.Write([]byte(`{
+					"api_version": "1.0",
+					"user": {"code": "frank", "quota": {}, "daily_traffic": []},
+					"nodes": [{"name":"🇺🇸DR-Hysteria2","region":"us","tier":"direct","protocol":"hysteria2","title":"Hysteria2"}],
+					"config": {"etag": "\"v1\"", "update_interval_secs": 3600},
+					"runtime": {
+						"announcement": {"id": "ann-1", "title": "Hi", "url": "https://notice.example.com/1"}
+					}
+				}`))
+			} else {
+				_, _ = w.Write([]byte(`{
+					"api_version": "1.0",
+					"user": {"code": "frank", "quota": {}, "daily_traffic": []},
+					"nodes": [{"name":"🇺🇸DR-Hysteria2","region":"us","tier":"direct","protocol":"hysteria2","title":"Hysteria2"}],
+					"config": {"etag": "\"v1\"", "update_interval_secs": 3600},
+					"runtime": {}
+				}`))
+			}
+		case "/sub/tokann123456/chaka/config":
+			w.Header().Set("ETag", `"v1"`)
+			_, _ = w.Write([]byte("proxies:\n  - { name: \"🇺🇸DR-Hysteria2\", type: hysteria2, server: edge1.example.com, port: 443 }\nproxy-groups:\n  - { name: PROXY, type: select, proxies: [\"🇺🇸DR-Hysteria2\", DIRECT] }\nrules:\n  - MATCH,PROXY\n"))
+		}
+	}))
+	defer srv.Close()
+
+	ctrl, err := NewController(Options{DataDir: t.TempDir(), Kernel: NewStubKernel()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap1, err := ctrl.BindAccount(context.Background(), srv.URL+"/sub/tokann123456")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap1.Announcement == nil || snap1.Announcement.ID != "ann-1" {
+		t.Fatalf("expected ann-1, got %+v", snap1.Announcement)
+	}
+
+	stage = 2
+	snap2, err := ctrl.RefreshAccount(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap2.Announcement != nil {
+		t.Fatalf("expected announcement cleared on refresh, got %+v", snap2.Announcement)
+	}
+}

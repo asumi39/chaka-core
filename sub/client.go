@@ -77,6 +77,7 @@ type BootstrapResult struct {
 	FallbackBases      []string
 	EffectiveBase      string
 	ClientUpdate       ClientUpdateMeta
+	Announcement       *v1.AnnouncementInfo
 }
 
 // ConfigResult holds YAML bytes (or NotModified=true on HTTP 304).
@@ -459,7 +460,9 @@ func (c *Client) FetchBootstrapWithProxy(ctx context.Context, sub ParsedSubscrip
 				DownloadURL      string   `json:"download_url"`
 				NotesURL         string   `json:"notes_url"`
 			} `json:"update"`
+			Announcement *rawAnnouncement `json:"announcement"`
 		} `json:"runtime"`
+		Announcement *rawAnnouncement `json:"announcement"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 		return BootstrapResult{}, fmt.Errorf("decode bootstrap JSON: %w", err)
@@ -565,6 +568,15 @@ func (c *Client) FetchBootstrapWithProxy(ctx context.Context, sub ParsedSubscrip
 		}
 	}
 
+	var ann *v1.AnnouncementInfo
+	rawAnn := payload.Runtime.Announcement
+	if rawAnn == nil {
+		rawAnn = payload.Announcement
+	}
+	if rawAnn != nil {
+		ann = normalizeAnnouncement(rawAnn, effective)
+	}
+
 	return BootstrapResult{
 		Brand:     brand,
 		Service:   service,
@@ -589,7 +601,84 @@ func (c *Client) FetchBootstrapWithProxy(ctx context.Context, sub ParsedSubscrip
 		FallbackBases:      fallbacks,
 		EffectiveBase:      effective,
 		ClientUpdate:       clientMeta,
+		Announcement:       ann,
 	}, nil
+}
+
+type rawAnnouncement struct {
+	ID          string `json:"id"`
+	Title       string `json:"title"`
+	URL         string `json:"url"`
+	Dismissible *bool  `json:"dismissible"`
+	Once        *bool  `json:"once"`
+	Width       int    `json:"width"`
+	Height      int    `json:"height"`
+	ExpiresAt   string `json:"expires_at"`
+}
+
+// IsAnnouncementExpired returns true when expiresAt parses as a UTC date/timestamp in the past.
+func IsAnnouncementExpired(expiresAt string) bool {
+	s := strings.TrimSpace(expiresAt)
+	if s == "" {
+		return false
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.Before(time.Now())
+	}
+	if t, err := time.Parse("2006-01-02", s); err == nil {
+		endOfDay := t.Add(23*time.Hour + 59*time.Minute + 59*time.Second)
+		return endOfDay.Before(time.Now().UTC())
+	}
+	return false
+}
+
+func normalizeAnnouncement(raw *rawAnnouncement, currentBase string) *v1.AnnouncementInfo {
+	id := strings.TrimSpace(raw.ID)
+	if id == "" {
+		return nil
+	}
+	validURL, ok := sanitizeFullHTTPSURL(raw.URL, currentBase)
+	if !ok {
+		return nil
+	}
+	expiresAt := strings.TrimSpace(raw.ExpiresAt)
+	if IsAnnouncementExpired(expiresAt) {
+		return nil
+	}
+	dismissible := true
+	if raw.Dismissible != nil {
+		dismissible = *raw.Dismissible
+	}
+	once := true
+	if raw.Once != nil {
+		once = *raw.Once
+	}
+	w := raw.Width
+	if w <= 0 {
+		w = 460
+	} else if w < 360 {
+		w = 360
+	} else if w > 720 {
+		w = 720
+	}
+	h := raw.Height
+	if h <= 0 {
+		h = 540
+	} else if h < 340 {
+		h = 340
+	} else if h > 760 {
+		h = 760
+	}
+	return &v1.AnnouncementInfo{
+		ID:          id,
+		Title:       strings.TrimSpace(raw.Title),
+		URL:         validURL,
+		Dismissible: dismissible,
+		Once:        once,
+		Width:       w,
+		Height:      h,
+		ExpiresAt:   expiresAt,
+	}
 }
 
 // FetchConfig calls GET /sub/<token>/chaka/config with optional If-None-Match ETag.

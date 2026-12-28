@@ -166,22 +166,35 @@ type UpdateInfo struct {
 	Error          string `json:"error,omitempty"`
 }
 
+// AnnouncementInfo describes an optional backend-pushed H5 notice popup.
+type AnnouncementInfo struct {
+	ID          string `json:"id"`
+	Title       string `json:"title,omitempty"`
+	URL         string `json:"url"`
+	Dismissible bool   `json:"dismissible"`
+	Once        bool   `json:"once"`
+	Width       int    `json:"width,omitempty"`
+	Height      int    `json:"height,omitempty"`
+	ExpiresAt   string `json:"expiresAt,omitempty"`
+}
+
 // StateSnapshot is the single source of truth rendered by all UI clients.
 type StateSnapshot struct {
-	Connected       bool             `json:"connected"`
-	TrayState       TrayState        `json:"trayState"`
-	Mode            ProxyMode        `json:"mode"`
-	TunnelMode      TunnelMode       `json:"tunnelMode"`
-	TunPrivileged   bool             `json:"tunPrivileged"`
-	SelectedNode    string           `json:"selectedNode"`
-	Account         AccountInfo      `json:"account"`
-	Groups          []NodeGroup      `json:"groups"`
-	Tailnets        []TailnetProfile `json:"tailnets"`
-	ActiveTailnetID string           `json:"activeTailnetId,omitempty"`
-	SystemTSAvail   bool             `json:"systemTailscaleAvailable"`
-	Update          *UpdateInfo      `json:"update,omitempty"`
-	LastError       string           `json:"lastError,omitempty"`
-	UpdatedAtUnix   int64            `json:"updatedAtUnix"`
+	Connected       bool              `json:"connected"`
+	TrayState       TrayState         `json:"trayState"`
+	Mode            ProxyMode         `json:"mode"`
+	TunnelMode      TunnelMode        `json:"tunnelMode"`
+	TunPrivileged   bool              `json:"tunPrivileged"`
+	SelectedNode    string            `json:"selectedNode"`
+	Account         AccountInfo       `json:"account"`
+	Groups          []NodeGroup       `json:"groups"`
+	Tailnets        []TailnetProfile  `json:"tailnets"`
+	ActiveTailnetID string            `json:"activeTailnetId,omitempty"`
+	SystemTSAvail   bool              `json:"systemTailscaleAvailable"`
+	Update          *UpdateInfo       `json:"update,omitempty"`
+	Announcement    *AnnouncementInfo `json:"announcement,omitempty"`
+	LastError       string            `json:"lastError,omitempty"`
+	UpdatedAtUnix   int64             `json:"updatedAtUnix"`
 }
 
 // --- Request parameter structs ---

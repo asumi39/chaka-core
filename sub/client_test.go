@@ -274,3 +274,52 @@ func TestBootstrapDecodesLiveRuntimeJSON(t *testing.T) {
 		t.Fatalf("unexpected runtime update meta: %+v", boot.ClientUpdate)
 	}
 }
+
+func TestBootstrapAnnouncementValidation(t *testing.T) {
+	cases := []struct {
+		name    string
+		json    string
+		wantNil bool
+		wantW   int
+		wantH   int
+	}{
+		{
+			name:  "valid with clamping and defaults",
+			json:  `{"api_version":"1.0","user":{"code":"a","quota":{},"daily_traffic":[]},"nodes":[],"config":{},"runtime":{"announcement":{"id":"n1","title":"Hello","url":"https://notice.example.com/h5","width":900,"height":200}}}`,
+			wantW: 720, wantH: 340,
+		},
+		{
+			name:    "non-https rejected",
+			json:    `{"api_version":"1.0","user":{"code":"a","quota":{},"daily_traffic":[]},"nodes":[],"config":{},"runtime":{"announcement":{"id":"n2","url":"http://evil.example.com/h5"}}}`,
+			wantNil: true,
+		},
+		{
+			name:    "expired dropped",
+			json:    `{"api_version":"1.0","user":{"code":"a","quota":{},"daily_traffic":[]},"nodes":[],"config":{},"runtime":{"announcement":{"id":"n3","url":"https://notice.example.com/old","expires_at":"2020-01-01"}}}`,
+			wantNil: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.json))
+			}))
+			defer srv.Close()
+			parsed, _ := ParseSubURL(srv.URL + "/sub/tok123456789")
+			boot, err := NewClient().FetchBootstrap(context.Background(), parsed)
+			if err != nil {
+				t.Fatalf("FetchBootstrap failed: %v", err)
+			}
+			if tc.wantNil {
+				if boot.Announcement != nil {
+					t.Fatalf("expected nil announcement, got %+v", boot.Announcement)
+				}
+				return
+			}
+			if boot.Announcement == nil || boot.Announcement.Width != tc.wantW || boot.Announcement.Height != tc.wantH || !boot.Announcement.Once || !boot.Announcement.Dismissible {
+				t.Fatalf("unexpected announcement: %+v", boot.Announcement)
+			}
+		})
+	}
+}

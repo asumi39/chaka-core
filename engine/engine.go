@@ -170,6 +170,7 @@ type persistedAccount struct {
 	DailyTraffic       []v1.DailyTrafficPoint `json:"dailyTraffic,omitempty"`
 	Groups             []v1.NodeGroup         `json:"groups,omitempty"`
 	ClientUpdate       sub.ClientUpdateMeta   `json:"clientUpdate,omitempty"`
+	Announcement       *v1.AnnouncementInfo   `json:"announcement,omitempty"`
 }
 
 // Controller is the single state machine driving desktop IPC and mobile FFI.
@@ -558,6 +559,11 @@ func (c *Controller) snapshotLocked() v1.StateSnapshot {
 	if daily == nil {
 		daily = []v1.DailyTrafficPoint{}
 	}
+	var ann *v1.AnnouncementInfo
+	if c.account.Announcement != nil && !sub.IsAnnouncementExpired(c.account.Announcement.ExpiresAt) {
+		copyAnn := *c.account.Announcement
+		ann = &copyAnn
+	}
 	return v1.StateSnapshot{
 		Connected:     c.connected,
 		TrayState:     tray,
@@ -585,6 +591,7 @@ func (c *Controller) snapshotLocked() v1.StateSnapshot {
 		ActiveTailnetID: tsList.ActiveID,
 		SystemTSAvail:   tsList.SystemAvailable,
 		Update:          c.updateInfoLocked(),
+		Announcement:    ann,
 		LastError:       c.lastError,
 		UpdatedAtUnix:   time.Now().Unix(),
 	}
@@ -739,6 +746,7 @@ func (c *Controller) bindSubscription(ctx context.Context, parsed sub.ParsedSubs
 			DailyTraffic:       boot.DailyTraffic,
 			Groups:             boot.Groups,
 			ClientUpdate:       boot.ClientUpdate,
+			Announcement:       boot.Announcement,
 		}
 		if !cfgRes.NotModified && len(cfgRes.BaseYAML) > 0 {
 			nextYAML = cfgRes.BaseYAML
