@@ -147,18 +147,49 @@ func TestHybridKernelHelperStatuses(t *testing.T) {
 		t.Fatalf("expected Privileged=true for ready helper")
 	}
 
+	// A different whole-binary hash alone must NOT mark the helper outdated.
 	mock.setInfo(kernelrpc.Info{
 		ProtocolVersion: kernelrpc.ProtocolVersion,
 		HelperVersion:   kernelrpc.HelperVersion,
 		MihomoVersion:   MihomoVersion,
-		BinarySHA256:    "sha-old",
+		BinarySHA256:    "sha-control-plane-changed",
+		Privileged:      true,
+	})
+	hk2.mu.Lock()
+	hk2.invalidateCacheLocked()
+	hk2.mu.Unlock()
+	if got := hk2.HelperStatus(); got.Status != v1.HelperReady || !got.UpToDate {
+		t.Fatalf("expected ready despite differing binary hash, got %+v", got)
+	}
+
+	// Older helper revision => outdated.
+	mock.setInfo(kernelrpc.Info{
+		ProtocolVersion: kernelrpc.ProtocolVersion,
+		HelperVersion:   "0.9",
+		MihomoVersion:   MihomoVersion,
+		BinarySHA256:    "sha-expected",
 		Privileged:      true,
 	})
 	hk2.mu.Lock()
 	hk2.invalidateCacheLocked()
 	hk2.mu.Unlock()
 	if got := hk2.HelperStatus(); got.Status != v1.HelperOutdated || got.UpToDate {
-		t.Fatalf("expected outdated, got %+v", got)
+		t.Fatalf("expected outdated for old helper version, got %+v", got)
+	}
+
+	// Older mihomo core => outdated.
+	mock.setInfo(kernelrpc.Info{
+		ProtocolVersion: kernelrpc.ProtocolVersion,
+		HelperVersion:   kernelrpc.HelperVersion,
+		MihomoVersion:   "v0.0.1",
+		BinarySHA256:    "sha-expected",
+		Privileged:      true,
+	})
+	hk2.mu.Lock()
+	hk2.invalidateCacheLocked()
+	hk2.mu.Unlock()
+	if got := hk2.HelperStatus(); got.Status != v1.HelperOutdated || got.UpToDate {
+		t.Fatalf("expected outdated for old mihomo, got %+v", got)
 	}
 
 	mock.setInfo(kernelrpc.Info{

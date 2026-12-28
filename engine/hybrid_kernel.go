@@ -130,8 +130,9 @@ func (h *HybridKernel) probeHelperStatus() *v1.HelperInfo {
 			if info.ProtocolVersion != kernelrpc.ProtocolVersion {
 				status.Status = v1.HelperIncompatible
 				status.UpToDate = false
-			} else if info.MihomoVersion != MihomoVersion ||
-				(h.expectedSHA256 != "" && info.BinarySHA256 != "" && info.BinarySHA256 != h.expectedSHA256) {
+			} else if info.MihomoVersion != MihomoVersion || info.HelperVersion != kernelrpc.HelperVersion {
+				// Staleness is decided by explicit semantic versions only. The whole-binary
+				// hash changes on any control-plane edit and must never trigger a root upgrade.
 				status.Status = v1.HelperOutdated
 				status.UpToDate = false
 			} else {

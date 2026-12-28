@@ -15,7 +15,10 @@ import (
 const (
 	// ProtocolVersion identifies the frozen kernel helper RPC contract.
 	ProtocolVersion = "1.0"
-	// HelperVersion identifies this helper implementation revision.
+	// HelperVersion identifies the privileged helper implementation revision.
+	// Bump it ONLY when kernelrpc or the mihomo kernel wrapper changes in a way that
+	// requires reinstalling the root helper (it triggers an admin-approved upgrade).
+	// Control-plane-only changes must NOT bump it.
 	HelperVersion = "1.0"
 )
 
