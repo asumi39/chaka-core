@@ -189,6 +189,8 @@ type Controller struct {
 	controllerAddr string
 
 	connected    bool
+	mobileMode   bool
+	tunFD        int
 	mode         v1.ProxyMode
 	tunnelMode   v1.TunnelMode
 	selectedNode string
@@ -211,6 +213,7 @@ type Options struct {
 	UpdateClient   *updater.Client
 	SystemTS       *tailscale.SystemDriver
 	ControllerAddr string
+	MobileMode     bool
 }
 
 // NewController initializes atomic storage, performs crash recovery cleanup for
@@ -242,6 +245,10 @@ func NewController(opts Options) (*Controller, error) {
 		return nil, err
 	}
 	tsMgr.SetOwnerUID(opts.OwnerUID)
+	initialTunnel := v1.TunnelSystemProxy
+	if opts.MobileMode {
+		initialTunnel = v1.TunnelTUN
+	}
 	c := &Controller{
 		dataDir:        opts.DataDir,
 		ownerUID:       opts.OwnerUID,
@@ -252,8 +259,9 @@ func NewController(opts Options) (*Controller, error) {
 		sysProxy:       opts.SysProxy,
 		mixedPort:      opts.MixedPort,
 		controllerAddr: opts.ControllerAddr,
+		mobileMode:     opts.MobileMode,
 		mode:           v1.ModeRule,
-		tunnelMode:     v1.TunnelSystemProxy,
+		tunnelMode:     initialTunnel,
 	}
 	c.loadPersisted()
 	return c, nil
@@ -283,7 +291,7 @@ func (c *Controller) loadPersisted() {
 			if rt.Mode == string(v1.ModeRule) || rt.Mode == string(v1.ModeGlobal) {
 				c.mode = v1.ProxyMode(rt.Mode)
 			}
-			if rt.TunnelMode == string(v1.TunnelSystemProxy) || rt.TunnelMode == string(v1.TunnelTUN) {
+			if !c.mobileMode && (rt.TunnelMode == string(v1.TunnelSystemProxy) || rt.TunnelMode == string(v1.TunnelTUN)) {
 				c.tunnelMode = v1.TunnelMode(rt.TunnelMode)
 			}
 			if rt.SelectedNode != "" {
@@ -609,6 +617,17 @@ func (c *Controller) snapshotLocked() v1.StateSnapshot {
 	}
 }
 
+// SetTunFD sets the active host-owned TUN file descriptor for mobile FD handoff mode.
+func (c *Controller) SetTunFD(fd int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.tunFD = fd
+}
+
+func (c *Controller) useLocalMixedProxyLocked() bool {
+	return c.connected && (c.tunnelMode == v1.TunnelSystemProxy || c.mobileMode)
+}
+
 func (c *Controller) compileWithLocked(baseYAML []byte, mode v1.ProxyMode, tunnelMode v1.TunnelMode) ([]byte, error) {
 	if len(baseYAML) == 0 {
 		return nil, fmt.Errorf("no subscription config cached; bind an account first")
@@ -617,6 +636,7 @@ func (c *Controller) compileWithLocked(baseYAML []byte, mode v1.ProxyMode, tunne
 		Mode:           string(mode),
 		MixedPort:      c.mixedPort,
 		EnableTUN:      tunnelMode == v1.TunnelTUN,
+		TunFD:          c.tunFD,
 		ControllerAddr: c.controllerAddr,
 		ActiveTailnet:  c.tsMgr.ActiveOverlay(),
 	})
@@ -653,7 +673,7 @@ func dedupeBases(primary string, extras ...[]string) []string {
 func (c *Controller) localProxyURL() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.connected && c.tunnelMode == v1.TunnelSystemProxy {
+	if c.useLocalMixedProxyLocked() {
 		return fmt.Sprintf("http://127.0.0.1:%d", c.mixedPort)
 	}
 	return ""
@@ -918,9 +938,10 @@ func (c *Controller) UnbindAccount() v1.StateSnapshot {
 	c.sysProxyMu.Lock()
 	defer c.sysProxyMu.Unlock()
 	c.mu.Lock()
-	wasTUN := c.connected && c.tunnelMode == v1.TunnelTUN
+	wasTUN := c.connected && c.tunnelMode == v1.TunnelTUN && !c.mobileMode
 	_ = c.kernel.Stop()
 	c.connected = false
+	c.tunFD = 0
 	_ = c.syncSysProxyLocked()
 	c.account = persistedAccount{}
 	c.baseYAML = nil
@@ -948,8 +969,15 @@ func (c *Controller) Connect() (v1.StateSnapshot, error) {
 	c.sysProxyMu.Lock()
 	defer c.sysProxyMu.Unlock()
 	c.mu.Lock()
+	if c.mobileMode && c.tunFD <= 0 {
+		err := fmt.Errorf("VPN tunnel interface not ready")
+		c.lastError = err.Error()
+		snap := c.snapshotLocked()
+		c.mu.Unlock()
+		return snap, err
+	}
 	setKernelTUNTarget(c.kernel, c.tunnelMode == v1.TunnelTUN)
-	if c.tunnelMode == v1.TunnelTUN && !c.kernel.Privileged() {
+	if !c.mobileMode && c.tunnelMode == v1.TunnelTUN && !c.kernel.Privileged() {
 		err := fmt.Errorf("TUN mode requires the privileged Chaka helper service")
 		c.lastError = err.Error()
 		snap := c.snapshotLocked()
@@ -1004,9 +1032,10 @@ func (c *Controller) Disconnect() v1.StateSnapshot {
 	c.sysProxyMu.Lock()
 	defer c.sysProxyMu.Unlock()
 	c.mu.Lock()
-	wasTUN := c.connected && c.tunnelMode == v1.TunnelTUN
+	wasTUN := c.connected && c.tunnelMode == v1.TunnelTUN && !c.mobileMode
 	_ = c.kernel.Stop()
 	c.connected = false
+	c.tunFD = 0
 	_ = c.syncSysProxyLocked()
 	c.saveRuntimeStateLocked()
 	chownTreeIfRoot(c.dataDir, c.ownerUID)
@@ -1257,7 +1286,7 @@ func (c *Controller) AddEmbeddedTailnet(p v1.AddEmbeddedTailnetParams) (v1.Tailn
 func (c *Controller) StartTailnetLogin(ctx context.Context, p v1.StartTailnetLoginParams) (v1.TailnetProfile, error) {
 	c.mu.Lock()
 	proxyAddr := ""
-	if c.connected && c.tunnelMode == v1.TunnelSystemProxy {
+	if c.useLocalMixedProxyLocked() {
 		proxyAddr = fmt.Sprintf("127.0.0.1:%d", c.mixedPort)
 	}
 	c.mu.Unlock()
@@ -1417,7 +1446,7 @@ func (c *Controller) RunDiag(ctx context.Context) v1.DiagResult {
 	c.mu.Lock()
 	base, tok, diagURL := c.account.BaseURL, c.account.Token, c.account.DiagPingURL
 	proxyURL := ""
-	if c.connected && c.tunnelMode == v1.TunnelSystemProxy {
+	if c.useLocalMixedProxyLocked() {
 		proxyURL = fmt.Sprintf("http://127.0.0.1:%d", c.mixedPort)
 	}
 	c.mu.Unlock()

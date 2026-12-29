@@ -217,3 +217,44 @@ func TestInlineOnlyMetadataAndStrictMinMerge(t *testing.T) {
 		t.Fatalf("unexpected inline-only result: %+v", inlineOnly.Info)
 	}
 }
+
+func TestAndroidAPKSelectionAndSHA256(t *testing.T) {
+	armHash := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	x64Hash := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	uniHash := "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/SHA256SUMS.txt" {
+			_, _ = w.Write([]byte(
+				armHash + "  Chaka-0.3.0-android-arm64.apk\n" +
+					x64Hash + "  Chaka-0.3.0-android-x86_64.apk\n" +
+					uniHash + "  Chaka-0.3.0-android-universal.apk\n",
+			))
+			return
+		}
+		_, _ = w.Write([]byte(`{
+			"tag_name": "v0.3.0",
+			"assets": [
+				{"name": "Chaka-0.3.0-android-arm64.apk", "browser_download_url": "` + srv.URL + `/Chaka-0.3.0-android-arm64.apk"},
+				{"name": "Chaka-0.3.0-android-x86_64.apk", "browser_download_url": "` + srv.URL + `/Chaka-0.3.0-android-x86_64.apk"},
+				{"name": "Chaka-0.3.0-android-universal.apk", "browser_download_url": "` + srv.URL + `/Chaka-0.3.0-android-universal.apk"},
+				{"name": "SHA256SUMS.txt", "browser_download_url": "` + srv.URL + `/SHA256SUMS.txt"}
+			]
+		}`))
+	}))
+	defer srv.Close()
+
+	c := NewClient()
+	armRes := c.Check(context.Background(), CheckRequest{CurrentVersion: "0.1.0", Platform: "android-arm64", FeedURL: srv.URL})
+	if armRes.Info.DownloadURL != srv.URL+"/Chaka-0.3.0-android-arm64.apk" || armRes.Info.SHA256 != armHash {
+		t.Fatalf("android-arm64 mismatch: %+v", armRes.Info)
+	}
+	x64Res := c.Check(context.Background(), CheckRequest{CurrentVersion: "0.1.0", Platform: "android-amd64", FeedURL: srv.URL})
+	if x64Res.Info.DownloadURL != srv.URL+"/Chaka-0.3.0-android-x86_64.apk" || x64Res.Info.SHA256 != x64Hash {
+		t.Fatalf("android-amd64 mismatch: %+v", x64Res.Info)
+	}
+	fbRes := c.Check(context.Background(), CheckRequest{CurrentVersion: "0.1.0", Platform: "android-armeabi-v7a", FeedURL: srv.URL})
+	if fbRes.Info.DownloadURL != srv.URL+"/Chaka-0.3.0-android-universal.apk" || fbRes.Info.SHA256 != uniHash {
+		t.Fatalf("android universal fallback mismatch: %+v", fbRes.Info)
+	}
+}

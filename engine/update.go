@@ -164,7 +164,7 @@ func (c *Controller) CheckUpdate(ctx context.Context, p v1.CheckUpdateParams) (v
 	backendFeed := strings.TrimSpace(inline.FeedURL)
 	cached := c.updateCfg.LastResult
 	proxyURL := ""
-	if c.connected && c.tunnelMode == v1.TunnelSystemProxy {
+	if c.useLocalMixedProxyLocked() {
 		proxyURL = "http://127.0.0.1:" + itoaPort(c.mixedPort)
 	}
 	if !p.Force && cached != nil &&

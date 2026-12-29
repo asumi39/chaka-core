@@ -38,6 +38,7 @@ type Options struct {
 	Mode           string // "rule" | "global"
 	MixedPort      int
 	EnableTUN      bool
+	TunFD          int // > 0 for Android/iOS VpnService/NEPacketTunnelProvider FD handoff
 	ControllerAddr string
 	ActiveTailnet  *EmbeddedTailnet
 }
@@ -85,22 +86,40 @@ func Compile(baseYAML []byte, opts Options) ([]byte, error) {
 
 	// 1. TUN section
 	tunNode := ensureMapMapping(root, "tun")
-	if opts.EnableTUN {
+	if opts.EnableTUN && opts.TunFD > 0 {
+		// Mobile FD handoff mode (Android VpnService / iOS NEPacketTunnelProvider).
+		// Keep tun: completely invariant across tailnet toggles and subscription reloads
+		// so mihomo's ReCreateTun sees tunConf.Equal(LastTunConf) == true and never
+		// closes the host-owned detached file descriptor.
 		setMapScalarTag(tunNode, "enable", "!!bool", "true")
-		setMapScalar(tunNode, "stack", "mixed")
-		setMapScalarTag(tunNode, "auto-route", "!!bool", "true")
-		setMapScalarTag(tunNode, "auto-detect-interface", "!!bool", "true")
+		setMapScalarTag(tunNode, "file-descriptor", "!!int", fmt.Sprintf("%d", opts.TunFD))
+		setMapScalar(tunNode, "stack", "gvisor")
+		setMapScalarTag(tunNode, "mtu", "!!int", "9000")
+		setMapScalarTag(tunNode, "auto-route", "!!bool", "false")
+		setMapScalarTag(tunNode, "auto-detect-interface", "!!bool", "false")
 		setMapScalarTag(tunNode, "strict-route", "!!bool", "false")
+		setMapSeqStrings(tunNode, "inet4-address", []string{"172.19.0.1/30"})
+		setMapSeqStrings(tunNode, "inet6-address", []string{"fdfe:dcba:9876::1/126"})
 		setMapSeqStrings(tunNode, "dns-hijack", []string{"any:53", "tcp://any:53"})
+		removeMapKeys(tunNode, "route-exclude-address", "inet4-route-exclude-address", "inet6-route-exclude-address")
 	} else {
-		setMapScalarTag(tunNode, "enable", "!!bool", "false")
-	}
-	excludeSeq := ensureMapSequence(tunNode, "route-exclude-address")
-	ensureSeqStrings(excludeSeq, "127.0.0.0/8", "169.254.0.0/16")
-	if embeddedActive {
-		removeSeqStrings(excludeSeq, TailscaleCGNATv4, TailscaleCGNATv6)
-	} else {
-		ensureSeqStrings(excludeSeq, TailscaleCGNATv4, TailscaleCGNATv6)
+		if opts.EnableTUN {
+			setMapScalarTag(tunNode, "enable", "!!bool", "true")
+			setMapScalar(tunNode, "stack", "mixed")
+			setMapScalarTag(tunNode, "auto-route", "!!bool", "true")
+			setMapScalarTag(tunNode, "auto-detect-interface", "!!bool", "true")
+			setMapScalarTag(tunNode, "strict-route", "!!bool", "false")
+			setMapSeqStrings(tunNode, "dns-hijack", []string{"any:53", "tcp://any:53"})
+		} else {
+			setMapScalarTag(tunNode, "enable", "!!bool", "false")
+		}
+		excludeSeq := ensureMapSequence(tunNode, "route-exclude-address")
+		ensureSeqStrings(excludeSeq, "127.0.0.0/8", "169.254.0.0/16")
+		if embeddedActive {
+			removeSeqStrings(excludeSeq, TailscaleCGNATv4, TailscaleCGNATv6)
+		} else {
+			ensureSeqStrings(excludeSeq, TailscaleCGNATv4, TailscaleCGNATv6)
+		}
 	}
 
 	// 2. DNS listener (loopback only) + nameserver-policy["+.ts.net"]

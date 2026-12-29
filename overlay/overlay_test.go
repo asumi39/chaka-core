@@ -286,3 +286,75 @@ rules:
 		t.Fatalf("expected overlay to inject GLOBAL proxy group, got %+v", cfg.ProxyGroups)
 	}
 }
+
+func TestCompileMobileTunFDInvariant(t *testing.T) {
+	ts := &EmbeddedTailnet{
+		ID:           "mob1",
+		Name:         "Personal",
+		Driver:       "embedded",
+		StateDir:     "/data/user/0/xyz.asumi.chaka/files/tailnets/mob1",
+		AcceptRoutes: true,
+		SubnetRoutes: []string{"10.20.0.0/16"},
+	}
+
+	offYAML, err := Compile([]byte(sampleBaseYAML), Options{
+		Mode:      "rule",
+		MixedPort: 7893,
+		EnableTUN: true,
+		TunFD:     42,
+	})
+	if err != nil {
+		t.Fatalf("Compile mobile off failed: %v", err)
+	}
+	onYAML, err := Compile([]byte(sampleBaseYAML), Options{
+		Mode:          "rule",
+		MixedPort:     7893,
+		EnableTUN:     true,
+		TunFD:         42,
+		ActiveTailnet: ts,
+	})
+	if err != nil {
+		t.Fatalf("Compile mobile embedded failed: %v", err)
+	}
+
+	extractTUN := func(b []byte) string {
+		var raw struct {
+			TUN map[string]any `yaml:"tun"`
+		}
+		if err := yaml.Unmarshal(b, &raw); err != nil {
+			t.Fatalf("unmarshal tun: %v", err)
+		}
+		out, err := yaml.Marshal(raw.TUN)
+		if err != nil {
+			t.Fatalf("marshal tun: %v", err)
+		}
+		return string(out)
+	}
+
+	tunOff := extractTUN(offYAML)
+	tunOn := extractTUN(onYAML)
+	if tunOff != tunOn {
+		t.Fatalf("tun block must remain invariant across tailnet toggles:\nOFF:\n%s\nON:\n%s", tunOff, tunOn)
+	}
+	var m map[string]any
+	if err := yaml.Unmarshal([]byte(tunOff), &m); err != nil {
+		t.Fatalf("unmarshal tun map: %v", err)
+	}
+	if m["file-descriptor"] != 42 || m["stack"] != "gvisor" || m["mtu"] != 9000 || m["auto-route"] != false || m["auto-detect-interface"] != false {
+		t.Fatalf("unexpected mobile tun config: %#v", m)
+	}
+	if _, hasExclude := m["route-exclude-address"]; hasExclude {
+		t.Fatalf("expected route-exclude-address removed in mobile FD mode, got %#v", m)
+	}
+
+	// Non-TUN sections must still rewrite normally when Tailnet is enabled.
+	cfgOn := decode(t, onYAML)
+	wantName := "chaka-ts-mob1"
+	if got := cfgOn.DNS.NameserverPolicy[TailscaleDomainPolicyKey]; !slices.Equal(got, []string{"ts://" + wantName}) {
+		t.Fatalf("expected +.ts.net -> ts://%s, got %v", wantName, got)
+	}
+	if !slices.Contains(cfgOn.Rules, "DOMAIN-SUFFIX,ts.net,"+wantName) ||
+		!slices.Contains(cfgOn.Rules, "IP-CIDR,10.20.0.0/16,"+wantName+",no-resolve") {
+		t.Fatalf("expected tailnet rules injected in mobile FD mode, got %v", cfgOn.Rules)
+	}
+}

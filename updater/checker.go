@@ -345,6 +345,8 @@ func pickGitHubAsset(assets []struct {
 		prefs = []string{".zip", ".dmg", ".tar.gz"}
 	case "windows":
 		prefs = []string{".zip", ".exe", ".msi"}
+	case "android":
+		prefs = []string{".apk"}
 	default:
 		prefs = []string{".tar.gz", ".appimage", ".deb", ".zip"}
 	}
@@ -368,7 +370,30 @@ func pickGitHubAsset(assets []struct {
 			continue
 		}
 		score := 0
-		if arch != "" && strings.Contains(name, arch) {
+		if osName == "android" {
+			switch arch {
+			case "arm64", "arm64-v8a":
+				if strings.Contains(name, "arm64") {
+					score += 20
+				} else if strings.Contains(name, "universal") {
+					score += 10
+				} else if strings.Contains(name, "x86_64") || strings.Contains(name, "amd64") || strings.Contains(name, "armeabi") || strings.Contains(name, "-x86.") || strings.Contains(name, "-x86-") {
+					score -= 25
+				}
+			case "amd64", "x86_64":
+				if strings.Contains(name, "x86_64") || strings.Contains(name, "amd64") {
+					score += 20
+				} else if strings.Contains(name, "universal") {
+					score += 10
+				} else if strings.Contains(name, "arm64") || strings.Contains(name, "armeabi") {
+					score -= 25
+				}
+			default:
+				if strings.Contains(name, "universal") {
+					score += 10
+				}
+			}
+		} else if arch != "" && strings.Contains(name, arch) {
 			score += 20
 		}
 		if osName == "darwin" && (strings.Contains(name, "macos") || strings.Contains(name, "darwin")) {

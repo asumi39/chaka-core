@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"runtime/debug"
+	"strings"
 	"sync"
 
 	"github.com/asumi39/chaka-core/engine"
@@ -23,11 +24,18 @@ type StateCallback interface {
 	OnState(snapshotJSON string)
 }
 
+// SocketProtector lets Android VpnService exclude outbound core sockets from the TUN
+// interface so traffic never loops back into the VPN tunnel.
+type SocketProtector interface {
+	Protect(fd int) bool
+}
+
 var (
 	mu       sync.Mutex
 	ctrl     *engine.Controller
 	srv      *ipc.Server
 	callback StateCallback
+	bgCancel context.CancelFunc
 )
 
 // ConfigureMobileMemory enforces Go's soft memory limit and aggressive GC.
@@ -40,23 +48,51 @@ func ConfigureMobileMemory(limitMB int64) {
 	debug.SetGCPercent(10)
 }
 
+// SetSocketProtector installs or clears the host VPN socket protection hook.
+func SetSocketProtector(p SocketProtector) {
+	registerSocketProtector(p)
+}
+
+// UpdateSystemDNS pushes comma-separated underlying network DNS servers into mihomo's
+// Android cmfa system resolver (falling back to reliable public resolvers if empty).
+func UpdateSystemDNS(csvServers string) {
+	var servers []string
+	for _, raw := range strings.Split(csvServers, ",") {
+		if s := strings.TrimSpace(raw); s != "" {
+			servers = append(servers, s)
+		}
+	}
+	if len(servers) == 0 {
+		servers = []string{"223.5.5.5", "1.1.1.1", "8.8.8.8"}
+	}
+	applySystemDNS(servers)
+}
+
 // Init initializes the shared controller and live mihomo kernel inside the
 // host-provided container directory (Android filesDir or iOS App Group container).
+// Safe to call repeatedly: returns nil if already initialized.
 func Init(dataDir string, memoryLimitMB int64) error {
+	mu.Lock()
+	defer mu.Unlock()
+	if ctrl != nil && srv != nil {
+		return nil
+	}
 	if memoryLimitMB > 0 {
 		ConfigureMobileMemory(memoryLimitMB)
 	}
-	mu.Lock()
-	defer mu.Unlock()
 
 	// Use dataDir as mihomo home so isolated tailnets/<id> state-dirs satisfy mihomo's subpath check.
 	kernel, err := engine.NewMihomoKernel(dataDir)
 	if err != nil {
 		return err
 	}
+	if mk, ok := any(kernel).(interface{ SetMobileMode(bool) }); ok {
+		mk.SetMobileMode(true)
+	}
 	c, err := engine.NewController(engine.Options{
-		DataDir: dataDir,
-		Kernel:  kernel,
+		DataDir:    dataDir,
+		Kernel:     kernel,
+		MobileMode: true,
 	})
 	if err != nil {
 		return err
@@ -72,36 +108,77 @@ func Init(dataDir string, memoryLimitMB int64) error {
 			cb.OnState(string(raw))
 		}
 	})
+	bgCtx, cancel := context.WithCancel(context.Background())
+	bgCancel = cancel
 	ctrl = c
 	srv = ipc.NewServer(c)
+	c.StartBackground(bgCtx)
 	return nil
 }
 
-// SetCallback registers the host listener for pushed StateSnapshot JSON strings.
+// SetCallback registers the host listener for pushed StateSnapshot JSON strings
+// and immediately emits the current snapshot asynchronously if initialized.
 func SetCallback(cb StateCallback) {
 	mu.Lock()
-	defer mu.Unlock()
 	callback = cb
+	c := ctrl
+	mu.Unlock()
+	if cb != nil && c != nil {
+		go func() {
+			if raw, err := json.Marshal(c.Snapshot()); err == nil {
+				cb.OnState(string(raw))
+			}
+		}()
+	}
 }
 
-// Start connects the proxy (tunFd is reserved for live mihomo/tun2socks handoff).
+// Start connects the proxy over the host-established TUN file descriptor.
 func Start(tunFd int64) error {
-	_ = tunFd
 	mu.Lock()
 	c := ctrl
 	mu.Unlock()
 	if c == nil {
 		return ErrNotInitialized()
 	}
-	_, err := c.Connect()
-	return err
+	c.SetTunFD(int(tunFd))
+	if _, err := c.Connect(); err != nil {
+		c.SetTunFD(0)
+		return err
+	}
+	return nil
 }
 
-// Stop disconnects the proxy cleanly.
+// Stop disconnects the proxy cleanly and clears the active TUN FD.
 func Stop() {
 	mu.Lock()
 	c := ctrl
 	mu.Unlock()
+	if c != nil {
+		c.Disconnect()
+	}
+}
+
+// ReconcileNetwork refreshes DNS caches after underlying network transitions
+// without tearing down the live VPN TUN interface or dropping active streams.
+func ReconcileNetwork() {
+	mu.Lock()
+	c := ctrl
+	mu.Unlock()
+	if c != nil {
+		_, _ = c.ReconcileNetwork(context.Background())
+	}
+}
+
+// Shutdown cancels background loops and disconnects cleanly.
+func Shutdown() {
+	mu.Lock()
+	cancel := bgCancel
+	bgCancel = nil
+	c := ctrl
+	mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	if c != nil {
 		c.Disconnect()
 	}

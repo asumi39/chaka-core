@@ -30,9 +30,10 @@ const MihomoVersion = "v1.19.36"
 // MihomoKernel embeds MetaCubeX/mihomo directly with gVisor TUN and native
 // type: tailscale + ts:// MagicDNS support (requires build tag `with_gvisor`).
 type MihomoKernel struct {
-	mu      sync.Mutex
-	homeDir string
-	running bool
+	mu         sync.Mutex
+	homeDir    string
+	running    bool
+	mobileMode bool
 }
 
 // NewMihomoKernel sets mihomo's isolated home directory and returns a live Kernel.
@@ -46,8 +47,22 @@ func NewMihomoKernel(homeDir string) (*MihomoKernel, error) {
 	return &MihomoKernel{homeDir: homeDir}, nil
 }
 
-func (m *MihomoKernel) Mode() string     { return "mihomo/" + MihomoVersion }
-func (m *MihomoKernel) Privileged() bool { return kernelrpc.IsPrivileged() }
+// SetMobileMode marks this kernel as running inside a mobile VPN extension
+// (Android VpnService / iOS NEPacketTunnelProvider) where FD-backed TUN does not
+// require root privileges and OS DNS flushing is handled by the host platform.
+func (m *MihomoKernel) SetMobileMode(enabled bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.mobileMode = enabled
+}
+
+func (m *MihomoKernel) Mode() string { return "mihomo/" + MihomoVersion }
+func (m *MihomoKernel) Privileged() bool {
+	m.mu.Lock()
+	mob := m.mobileMode
+	m.mu.Unlock()
+	return mob || kernelrpc.IsPrivileged()
+}
 
 // Validate parses and validates cfgYAML without modifying the running kernel.
 func (m *MihomoKernel) Validate(cfgYAML []byte) (err error) {
@@ -113,7 +128,9 @@ func (m *MihomoKernel) Stop() (err error) {
 	_ = m.closeAllLocked()
 	releaseListeners()
 	executor.Shutdown()
-	kernelrpc.FlushSystemDNSCache()
+	if !m.mobileMode {
+		kernelrpc.FlushSystemDNSCache()
+	}
 	m.running = false
 	return nil
 }
