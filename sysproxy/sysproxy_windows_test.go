@@ -2,7 +2,10 @@
 
 package sysproxy
 
-import "testing"
+import (
+	"testing"
+	"unsafe"
+)
 
 func TestBuildProxyOverride_DeduplicatesAndAppendsLocal(t *testing.T) {
 	got := buildProxyOverride([]string{"localhost", " 127.* ", "LOCALHOST", "", "10.*", "<LOCAL>"})
@@ -26,12 +29,34 @@ func TestIsMatchingProxyServer(t *testing.T) {
 		{"127.0.0.1:7893", "127.0.0.1:7893", true},
 		{"  127.0.0.1:7893  ", "127.0.0.1:7893", true},
 		{"LOCALHOST:7893", "localhost:7893", true},
+		{"http=127.0.0.1:7893;https=127.0.0.1:7893", "127.0.0.1:7893", true},
+		{"http=127.0.0.1:7893;https=127.0.0.1:7890", "127.0.0.1:7893", false},
+		{"http=127.0.0.1:7893;socks=127.0.0.1:7893;", "127.0.0.1:7893", true},
 		{"127.0.0.1:7890", "127.0.0.1:7893", false},
+		{"http=127.0.0.1:7893;invalid", "127.0.0.1:7893", false},
 		{"", "127.0.0.1:7893", false},
 	}
 	for _, tc := range cases {
 		if got := isMatchingProxyServer(tc.current, tc.want); got != tc.match {
 			t.Errorf("isMatchingProxyServer(%q, %q) = %v, want %v", tc.current, tc.want, got, tc.match)
 		}
+	}
+}
+
+func TestWininetPerConnStructLayout64Bit(t *testing.T) {
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		t.Skip("layout assertion applies to 64-bit Windows")
+	}
+	if got := unsafe.Sizeof(internetPerConnOption{}); got != 16 {
+		t.Fatalf("sizeof(internetPerConnOption) = %d, want 16", got)
+	}
+	if got := unsafe.Offsetof(internetPerConnOption{}.Value); got != 8 {
+		t.Fatalf("offsetof(internetPerConnOption.Value) = %d, want 8", got)
+	}
+	if got := unsafe.Sizeof(internetPerConnOptionList{}); got != 32 {
+		t.Fatalf("sizeof(internetPerConnOptionList) = %d, want 32", got)
+	}
+	if got := unsafe.Offsetof(internetPerConnOptionList{}.Options); got != 24 {
+		t.Fatalf("offsetof(internetPerConnOptionList.Options) = %d, want 24", got)
 	}
 }

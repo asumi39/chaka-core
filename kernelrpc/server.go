@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -22,8 +23,10 @@ type Server struct {
 	dataDir       string
 	socketUID     int
 
-	mu      sync.Mutex
-	running bool
+	mu          sync.Mutex
+	running     bool
+	watchCancel context.CancelFunc
+	runGen      uint64
 }
 
 // NewServer constructs a kernelrpc Server wrapping kernel.
@@ -99,6 +102,7 @@ func (s *Server) Dispatch(raw []byte) (resp Response) {
 		}
 		s.mu.Lock()
 		s.running = true
+		s.armOwnerWatchLocked(p.OwnerPID)
 		s.mu.Unlock()
 		chownMihomoArtifacts(s.dataDir, s.socketUID)
 		return ok(OKResult{OK: true})
@@ -110,16 +114,20 @@ func (s *Server) Dispatch(raw []byte) (resp Response) {
 		if err := s.kernel.Reload(p.YAML); err != nil {
 			return errResp(req.ID, "reload_failed", err.Error())
 		}
+		s.mu.Lock()
+		if p.OwnerPID > 0 {
+			s.armOwnerWatchLocked(p.OwnerPID)
+		}
+		s.mu.Unlock()
 		chownMihomoArtifacts(s.dataDir, s.socketUID)
 		return ok(OKResult{OK: true})
 	case "kernel.stop":
 		s.mu.Lock()
 		wasRunning := s.running
-		s.mu.Unlock()
-		err := s.kernel.Stop()
-		s.mu.Lock()
+		s.cancelOwnerWatchLocked()
 		s.running = false
 		s.mu.Unlock()
+		err := s.kernel.Stop()
 		chownMihomoArtifacts(s.dataDir, s.socketUID)
 		if wasRunning {
 			FlushSystemDNSCache()
@@ -166,6 +174,43 @@ func (s *Server) Dispatch(raw []byte) (resp Response) {
 	}
 }
 
+func (s *Server) cancelOwnerWatchLocked() {
+	if s.watchCancel != nil {
+		s.watchCancel()
+		s.watchCancel = nil
+	}
+	s.runGen++
+}
+
+func (s *Server) armOwnerWatchLocked(ownerPID int) {
+	s.cancelOwnerWatchLocked()
+	if ownerPID <= 0 {
+		return
+	}
+	gen := s.runGen
+	wctx, cancel := context.WithCancel(context.Background())
+	s.watchCancel = cancel
+	go WatchProcessExit(wctx, ownerPID, func() {
+		s.stopForDeadOwner(gen, ownerPID)
+	})
+}
+
+func (s *Server) stopForDeadOwner(gen uint64, pid int) {
+	s.mu.Lock()
+	if !s.running || s.runGen != gen {
+		s.mu.Unlock()
+		return
+	}
+	s.cancelOwnerWatchLocked()
+	s.running = false
+	s.mu.Unlock()
+
+	log.Printf("kernelrpc: owner process %d exited; stopping orphaned kernel", pid)
+	_ = s.kernel.Stop()
+	FlushSystemDNSCache()
+	chownMihomoArtifacts(s.dataDir, s.socketUID)
+}
+
 // ListenUnixWithOwner serves kernelrpc over socketPath (Unix socket or Windows Named Pipe) until ctx is canceled.
 func (s *Server) ListenUnixWithOwner(ctx context.Context, socketPath string, socketUID int) error {
 	ln, cleanup, err := listenSocket(socketPath, socketUID)
@@ -177,6 +222,7 @@ func (s *Server) ListenUnixWithOwner(ctx context.Context, socketPath string, soc
 		cleanup()
 		s.mu.Lock()
 		wasRunning := s.running
+		s.cancelOwnerWatchLocked()
 		s.running = false
 		s.mu.Unlock()
 		if wasRunning {

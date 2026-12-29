@@ -394,3 +394,94 @@ func TestReconcileNetworkInTUNModeDoesNotDropConnectionsOrReload(t *testing.T) {
 		t.Fatalf("expected no Reload in TUN mode, before=%d after=%d", reloadsBefore, k.reloadCount)
 	}
 }
+
+type orderedEventSysProxy struct {
+	mu     *sync.Mutex
+	events *[]string
+}
+
+func (o *orderedEventSysProxy) Enable(host string, port int, bypass []string) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	*o.events = append(*o.events, "sysproxy.enable")
+	return nil
+}
+
+func (o *orderedEventSysProxy) Disable() error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	*o.events = append(*o.events, "sysproxy.disable")
+	return nil
+}
+
+func (o *orderedEventSysProxy) DisableServices(_ []string) error {
+	return o.Disable()
+}
+
+func (o *orderedEventSysProxy) TouchedServices() []string { return []string{"wininet"} }
+
+func (o *orderedEventSysProxy) EnsureApplied(host string, port int, bypass []string) (bool, error) {
+	return false, nil
+}
+
+type orderedEventKernel struct {
+	*StubKernel
+	mu     *sync.Mutex
+	events *[]string
+}
+
+func (k *orderedEventKernel) Stop() error {
+	k.mu.Lock()
+	*k.events = append(*k.events, "kernel.stop")
+	k.mu.Unlock()
+	return k.StubKernel.Stop()
+}
+
+func TestDisconnectDisablesSysProxyBeforeKernelStop(t *testing.T) {
+	var mu sync.Mutex
+	var events []string
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "base.yaml"), []byte(testBaseYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sp := &orderedEventSysProxy{mu: &mu, events: &events}
+	k := &orderedEventKernel{StubKernel: NewStubKernel(), mu: &mu, events: &events}
+	ctrl, err := NewController(Options{DataDir: dir, Kernel: k, SysProxy: sp})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := ctrl.Connect(); err != nil {
+		t.Fatalf("Connect failed: %v", err)
+	}
+	mu.Lock()
+	events = nil
+	mu.Unlock()
+
+	ctrl.Disconnect()
+	mu.Lock()
+	gotDisconnect := slices.Clone(events)
+	events = nil
+	mu.Unlock()
+	if len(gotDisconnect) < 2 || gotDisconnect[0] != "sysproxy.disable" || gotDisconnect[1] != "kernel.stop" {
+		t.Fatalf("Disconnect order = %v, want [sysproxy.disable kernel.stop]", gotDisconnect)
+	}
+
+	if _, err := ctrl.Connect(); err != nil {
+		t.Fatalf("Connect before UnbindAccount failed: %v", err)
+	}
+	mu.Lock()
+	events = nil
+	mu.Unlock()
+
+	ctrl.UnbindAccount()
+	mu.Lock()
+	gotUnbind := slices.Clone(events)
+	mu.Unlock()
+	if len(gotUnbind) < 2 || gotUnbind[0] != "sysproxy.disable" || gotUnbind[1] != "kernel.stop" {
+		t.Fatalf("UnbindAccount order = %v, want [sysproxy.disable kernel.stop]", gotUnbind)
+	}
+}
+

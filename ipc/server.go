@@ -16,12 +16,19 @@ import (
 
 // Server handles JSON-RPC v1 requests over a Unix domain socket.
 type Server struct {
-	ctrl       *engine.Controller
-	onShutdown func()
+	ctrl             *engine.Controller
+	onBeforeShutdown func()
+	onShutdown       func()
 }
 
 func NewServer(ctrl *engine.Controller) *Server {
 	return &Server{ctrl: ctrl}
+}
+
+// SetOnBeforeShutdown registers an optional callback invoked before core.shutdown
+// starts disconnecting, allowing background loops to stop immediately.
+func (s *Server) SetOnBeforeShutdown(fn func()) {
+	s.onBeforeShutdown = fn
 }
 
 // SetOnShutdown registers an optional callback invoked shortly after core.shutdown.
@@ -53,6 +60,11 @@ func (s *Server) Dispatch(ctx context.Context, raw []byte) (resp v1.Response) {
 	case "core.version":
 		return ok(s.ctrl.Version())
 	case "core.shutdown":
+		// Stop background loops before disconnecting so Proxy Guard or auto-refresh
+		// cannot contend for locks during teardown.
+		if s.onBeforeShutdown != nil {
+			s.onBeforeShutdown()
+		}
 		// Disconnect synchronously before replying so TUN, system proxy, and DNS
 		// caches are cleaned up before the client exits.
 		s.ctrl.Disconnect()

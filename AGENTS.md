@@ -8,17 +8,18 @@
 
 | Repository | Visibility | Stack | Status |
 | --- | --- | --- | --- |
-| `asumi39/chaka-core` | Public (MIT) | Go 1.24 · `mihomo v1.19.36` · `sing-tun@v0.4.30` | **Production · `v0.1.0`** |
-| `asumi39/chaka-macos` | Public (MIT) | SwiftPM · SwiftUI · AppKit · WKWebView | **Production · `v0.1.0`** |
-| `asumi39/chaka-windows` | Public (MIT) | .NET 8 · WinUI 3 (`ARM64` + `x64`) · WebView2 · Inno Setup 6 | **Preview · `v0.1.0`** |
+| `asumi39/chaka-core` | Public (MIT) | Go 1.24 · `mihomo v1.19.36` · `sing-tun@v0.4.30` | **Production · `v0.1.1`** |
+| `asumi39/chaka-macos` | Public (MIT) | SwiftPM · SwiftUI · AppKit · WKWebView | **Production · `v0.1.1`** |
+| `asumi39/chaka-windows` | Public (MIT) | .NET 8 · WinUI 3 (`ARM64` + `x64`) · WebView2 · Inno Setup 6 | **Preview · `v0.1.1`** |
 | `asumi39/chaka-linux` | Public (MIT) | Rust · GTK4 / Libadwaita · systemd | Scaffold |
 | `asumi39/chaka-android` | Public (MIT) | Kotlin · Jetpack Compose · VpnService | **Preview · `v0.1.0`** |
-| `asumi39/chaka-ios` | Public (MIT) | SwiftUI · `NEPacketTunnelProvider` | Reserved scaffold |
+| `asumi39/chaka-ios` | Public (MIT) | SwiftUI · `NEPacketTunnelProvider` | **Preview · `v0.1.0`** |
 
 ## Shared Product Principles & Non-Negotiable Invariants
 
 - **"Less is More" minimalism**: Minimal chrome, high signal, zero redundant controls or manual override knobs.
 - **V2-2d Obsidian Indigo design system**: Canvas `#0E1320`, surface `#161E31`, accent `#7B9CFF`, Chakana emblem, and intentional country flag emojis (preserve flags; they are not clutter).
+- **Versioning policy**: Major/minor bumps (`X.Y.0`) are full-stack feature updates synchronized across all repositories; patch bumps (`X.Y.Z`) are per-repo bug fixes and do **not** bump unrelated repositories. Client CI / `build-core.sh` checks validate major.minor (`X.Y.*`) compatibility against `chaka-core`.
 - **Zero hardcoded service domains**: Never embed private backend hostnames, IPs, or tokens anywhere in public code, tests, docs, or release notes. All endpoints, sync intervals, update feed URLs, minimum versions, and optional H5 announcement popups come from the backend live runtime JSON. Do not add manual update-source override UI.
 - **Decoupled control plane vs. privileged TUN helper**:
   - The user-space daemon (`chaka-daemon`) owns config, Tailscale, runtime JSON sync, update checks, and UI IPC (`chaka.sock` on Unix, `\\.\pipe\chaka-core` on Windows).
@@ -38,7 +39,7 @@
 
 - `cmd/chaka-daemon/`: Daemon entrypoint (`main.go`) plus Windows SCM service host (`service_windows.go`, `service_other.go`) for `ChakaKernelHelper`.
 - `protocol/v1/`: Stable client-daemon JSON-RPC contract (`types.go`, `SPEC.md`). Includes `VersionInfo.{BinarySHA256,PID}`, `StateSnapshot.Helper`, `core.shutdown`, and `UpdateInfo`.
-- `kernelrpc/`: Frozen privileged helper RPC (`ProtocolVersion = "1.0"`, `HelperVersion = "1.1"`):
+- `kernelrpc/`: Frozen privileged helper RPC (`ProtocolVersion = "1.0"`, `HelperVersion = "1.2"`, owner-PID watchdog `watch_windows.go`/`watch_other.go`):
   - `protocol.go`, `server.go`, `client.go`
   - Dual transport: `transport_unix.go` (`AF_UNIX`) and `transport_windows.go` (Named Pipe via `go-winio`)
   - Privilege check: `priv_unix.go` and `priv_windows.go` (`IsElevated()`)
@@ -48,7 +49,7 @@
   - `hybrid_kernel.go`: Delegates privileged TUN operations to `kernelrpc` while keeping control plane unprivileged.
   - `mihomo_kernel.go` / `mihomo_kernel_stub.go`: Embedded `mihomo` lifecycle (`with_gvisor` build tag).
 - `ipc/`: Client-facing JSON-RPC server (`server.go`, `transport_unix.go`, `transport_windows.go`).
-- `sysproxy/`: System proxy management (`sysproxy_darwin.go` via `networksetup`, `sysproxy_windows.go` via `HKCU\...\Internet Settings` + `wininet.dll` `InternetSetOptionW`, `sysproxy_other.go`).
+- `sysproxy/`: System proxy management (`sysproxy_darwin.go` via `networksetup` across all enabled services with bypass clearing, `sysproxy_windows.go` via WinINet `INTERNET_OPTION_PER_CONNECTION_OPTION` + `ProxyServer`/`ProxyOverride` cleanup, `sysproxy_other.go`).
 - `tailscale/`: Official Tailscale OAuth driver (`oauth.go`, `oauth_driver.go`, `oauth_stub.go`), multi-tailnet manager (`manager.go`), and optional system `tailscaled` detection (`system.go`).
 - `sub/`: Bootstrap, runtime JSON fetch, fallback origin handling, and HTTP 426 minimum-version handling (`client.go`).
 - `updater/`: Semver comparison (`semver.go`) and manifest / GitHub Releases checker (`checker.go`). Prefers `.zip` on `darwin`/`windows`, matches arch tokens (`amd64`/`arm64`), and resolves per-asset checksums from `SHA256SUMS.txt`.
@@ -81,12 +82,12 @@ GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build -tags with_gvisor -trimpath -ld
 3. **Always clear untracked loopback proxy entries on disable**: `DarwinManager.Disable()` also clears active interfaces pointing at Chaka's proxy port (`127.0.0.1:7893`) without disturbing unrelated ports (e.g. `7890`).
 4. **macOS `AF_UNIX` 104-byte socket path limit**: `t.TempDir()` is too long on macOS; use `os.MkdirTemp("/tmp", "ck-*")` in socket tests.
 5. **Never pipe `go test` into `grep` without `set -euo pipefail`**: Doing so masks test failures and race detector exits.
-6. **Do not bump `kernelrpc.HelperVersion` for UI-only or control-plane changes**: Only bump `HelperVersion` (currently `"1.1"`) when the privileged helper binary's behavior or RPC contract actually changes.
+6. **Do not bump `kernelrpc.HelperVersion` for UI-only or control-plane changes**: Only bump `HelperVersion` (currently `"1.2"`) when the privileged helper binary's behavior or RPC contract actually changes.
 7. **`sing-tun@v0.4.30` embeds `wintun.dll` for both `amd64` and `arm64`**: No external `wintun.dll` needs to be shipped with Windows builds.
 
 ## Current Status & Next Steps
 
-- **HEAD status**: `v0.1.0` unified release baseline across `chaka-core`, `chaka-macos`, and `chaka-windows` (`ARM64` + `x64`, Inno Setup installer + portable zip).
+- **HEAD status**: `v0.1.1` patch release — WinINet `INTERNET_OPTION_PER_CONNECTION_OPTION` cleanup, macOS disconnected-interface & bypass cleanup, disconnect ordering (proxy disabled before `kernel.Stop()`), `HelperVersion = "1.2"` owner-PID & `--parent-pid` watchdogs, startup residual cleanup, and TUN `fake-ip-filter` + default `sniffer`.
 - **Next steps**:
   - Address any real-device feedback from Windows ARM64 testing (`ChakaKernelHelper` SCM service, WinINet proxy cleanup, `DnsFlushResolverCache`).
   - Keep `mobile/` API surface ready for `chaka-android` (`ChakaCore.aar`) and `chaka-ios` (`ChakaCore.xcframework`).

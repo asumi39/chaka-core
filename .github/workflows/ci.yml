@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  CHAKA_VERSION: "0.1.0"
+  CHAKA_VERSION: "0.1.1"
 
 jobs:
   build:
@@ -162,12 +162,13 @@ jobs:
           rows = "\n".join(f"| `{name}` | {plat} | `{sums[name]}` |" for name, plat in files)
           notes = f"""## Highlights
 
-          - **Unified `v{ver}` release baseline** across `chaka-core`, `chaka-macos`, and `chaka-windows` (`CoreVersion` and `ClientVersion` aligned to `{ver}`).
+          - **Patch release `v{ver}`** (major.minor compatible with `0.1.x` clients — no version bump required in untouched client repositories).
+          - **Windows system proxy cleanup fix**: Uses WinINet `INTERNET_OPTION_PER_CONNECTION_OPTION` to synchronize `Connections\\DefaultConnectionSettings`, clears `ProxyServer` and `ProxyOverride` when matching Chaka's port (even if `ProxyEnable` is already `0`), and disables the system proxy **before** stopping the kernel during disconnect and unbind.
+          - **macOS system proxy cleanup fix**: Scans all enabled network services (including disconnected interfaces), matches web/secure-web/SOCKS strictly on Chaka's loopback port (leaving foreign ports untouched), and clears custom bypass domains (`networksetup -setproxybypassdomains <svc> Empty`).
+          - **Orphaned TUN / daemon protection**: Adds owner-PID watchdog in `ChakaKernelHelper` (`HelperVersion = 1.2`), `--parent-pid` watchdog in `chaka-daemon`, background-loop cancellation before `core.shutdown` disconnect, and startup cleanup for stale proxies and orphaned kernel helpers.
+          - **TUN Fake-IP compatibility**: Merges Steam, Epic, Windows NCSI, Apple connectivity/NTP, and LAN exemptions into `dns.fake-ip-filter` (blacklist mode) and injects a default `sniffer` block when missing so desktop apps retain real IPs after disconnecting.
           - **Embedded `MetaCubeX/mihomo` `v1.19.36`** built with `CGO_ENABLED=0 -tags with_gvisor -trimpath -ldflags "-s -w"`.
-          - **Official Tailscale interactive browser OAuth** with isolated per-profile `tsnet` state and mutually exclusive single-active multi-tailnet switching.
-          - **Native Windows support**: Named Pipe IPC, `ChakaKernelHelper` SCM service host, WinINet proxy preservation/cleanup, and `DnsFlushResolverCache`.
-          - **Zero hardcoded backend domains**: dynamic `chaka://auth?base=<origin>&token=<token>` onboarding, HTTP `308` permanent redirect handling, probe-before-commit `api_base` migration, and `fallback_bases` failover.
-          - **Non-destructive TUN reconcile** and root-vs-user data-directory ownership preservation (`--socket-uid`).
+          - **Zero hardcoded backend domains**: dynamic `chaka://auth?base=<origin>&token=<token>` onboarding, HTTP `308` handling, probe-before-commit `api_base` migration, and `fallback_bases` failover.
 
           ## Artifacts
 

@@ -142,6 +142,20 @@ func Compile(baseYAML []byte, opts Options) ([]byte, error) {
 	} else {
 		setMapSeqStrings(policyNode, TailscaleDomainPolicyKey, []string{TailscaleMagicDNS})
 	}
+	if opts.EnableTUN {
+		// Merge default Fake-IP blacklist exemptions so Steam, Epic, Windows NCSI,
+		// and LAN hosts receive real IPs and survive disconnect without stale 198.18.x.x entries.
+		filterModeNode, _ := findMapValue(dnsNode, "fake-ip-filter-mode")
+		filterMode := ""
+		if filterModeNode != nil {
+			filterMode = strings.ToLower(strings.TrimSpace(filterModeNode.Value))
+		}
+		if filterMode == "" || filterMode == "blacklist" {
+			fakeIPSeq := ensureMapSequence(dnsNode, "fake-ip-filter")
+			ensureSeqStrings(fakeIPSeq, defaultTunFakeIPFilter...)
+		}
+		ensureDefaultSniffer(root)
+	}
 
 	// 3. Proxies: remove any stale chaka-ts-* entry, inject active embedded node if any
 	proxiesSeq := ensureMapSequence(root, "proxies")
@@ -193,6 +207,70 @@ func ensureGlobalProxyGroup(root *yaml.Node) {
 	setMapScalar(g, "type", "select")
 	setMapSeqStrings(g, "proxies", []string{"PROXY", "DIRECT"})
 	groupsNode.Content = append(groupsNode.Content, g)
+}
+
+var defaultTunFakeIPFilter = []string{
+	"*.lan",
+	"*.local",
+	"dns.msftncsi.com",
+	"www.msftncsi.com",
+	"www.msftconnecttest.com",
+	"+.msftconnecttest.com",
+	"+.msftncsi.com",
+	"time.*.com",
+	"ntp.*.com",
+	"+.stun.*.*",
+	"+.stun.*.*.*",
+	"captive.apple.com",
+	"time.apple.com",
+	"time.*.apple.com",
+	"swscan.apple.com",
+	"mesu.apple.com",
+	"+.steampowered.com",
+	"+.steamcommunity.com",
+	"+.steamcontent.com",
+	"+.steamstatic.com",
+	"+.steamserver.net",
+	"steamcdn-a.akamaihd.net",
+	"+.epicgames.com",
+	"+.epicgames.dev",
+	"+.ol.epicgames.com",
+	"+.unrealengine.com",
+	"+.battlenet.com.cn",
+	"+.blizzard.com",
+	"+.xboxlive.com",
+	"+.ea.com",
+	"+.riotgames.com",
+}
+
+func ensureDefaultSniffer(root *yaml.Node) {
+	if _, idx := findMapValue(root, "sniffer"); idx >= 0 {
+		return
+	}
+	sniffer := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	setMapScalarTag(sniffer, "enable", "!!bool", "true")
+	setMapScalarTag(sniffer, "force-dns-mapping", "!!bool", "true")
+	setMapScalarTag(sniffer, "parse-pure-ip", "!!bool", "true")
+	setMapScalarTag(sniffer, "override-destination", "!!bool", "true")
+
+	sniff := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	httpCfg := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	setMapSeqStrings(httpCfg, "ports", []string{"80", "8080-8880"})
+	setMapScalarTag(httpCfg, "override-destination", "!!bool", "true")
+
+	tlsCfg := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	setMapSeqStrings(tlsCfg, "ports", []string{"443", "8443"})
+
+	quicCfg := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	setMapSeqStrings(quicCfg, "ports", []string{"443", "8443"})
+
+	sniff.Content = append(sniff.Content,
+		scalarNode("HTTP"), httpCfg,
+		scalarNode("TLS"), tlsCfg,
+		scalarNode("QUIC"), quicCfg,
+	)
+	sniffer.Content = append(sniffer.Content, scalarNode("sniff"), sniff)
+	root.Content = append(root.Content, scalarNode("sniffer"), sniffer)
 }
 
 func buildTailscaleProxyNode(name string, ts *EmbeddedTailnet) *yaml.Node {

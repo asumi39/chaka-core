@@ -227,6 +227,12 @@ func (h *HybridKernel) Reload(cfgYAML []byte) error {
 	return nil
 }
 
+func (h *HybridKernel) StopStaleRemote() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.stopRemoteIfNeededLocked(false)
+}
+
 func (h *HybridKernel) stopRemoteIfNeededLocked(knownActive bool) {
 	if h.remote == nil || h.remote.SocketPath() == "" {
 		return

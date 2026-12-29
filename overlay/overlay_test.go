@@ -376,3 +376,82 @@ func TestCompileMobileTunFDInvariant(t *testing.T) {
 		t.Fatalf("expected explicit mtu 4064, got %#v", iosMap["mtu"])
 	}
 }
+
+func TestCompileTunFakeIPFilterAndSniffer(t *testing.T) {
+	baseWithCustomFilter := strings.Replace(sampleBaseYAML, "  enable: true\n", "  enable: true\n  fake-ip-filter:\n    - \"+.custom.internal\"\n", 1)
+	out, err := Compile([]byte(baseWithCustomFilter), Options{
+		Mode:      "rule",
+		EnableTUN: true,
+	})
+	if err != nil {
+		t.Fatalf("Compile TUN failed: %v", err)
+	}
+
+	var doc struct {
+		DNS struct {
+			FakeIPFilter []string `yaml:"fake-ip-filter"`
+		} `yaml:"dns"`
+		Sniffer struct {
+			Enable          bool `yaml:"enable"`
+			ForceDNSMapping bool `yaml:"force-dns-mapping"`
+			ParsePureIP     bool `yaml:"parse-pure-ip"`
+		} `yaml:"sniffer"`
+	}
+	if err := yaml.Unmarshal(out, &doc); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	for _, want := range []string{
+		"+.custom.internal",
+		"dns.msftncsi.com",
+		"www.msftconnecttest.com",
+		"+.steampowered.com",
+		"+.epicgames.com",
+		"*.lan",
+	} {
+		if !slices.Contains(doc.DNS.FakeIPFilter, want) {
+			t.Fatalf("expected fake-ip-filter to contain %q, got %v", want, doc.DNS.FakeIPFilter)
+		}
+	}
+	if !doc.Sniffer.Enable || !doc.Sniffer.ForceDNSMapping || !doc.Sniffer.ParsePureIP {
+		t.Fatalf("expected default sniffer injected, got %+v", doc.Sniffer)
+	}
+
+	// Respect whitelist and rule modes without injecting blacklist entries.
+	for _, mode := range []string{"whitelist", "rule"} {
+		baseMode := strings.Replace(sampleBaseYAML, "  enable: true\n", "  enable: true\n  fake-ip-filter-mode: "+mode+"\n  fake-ip-filter:\n    - \"only.example\"\n", 1)
+		modeOut, err := Compile([]byte(baseMode), Options{Mode: "rule", EnableTUN: true})
+		if err != nil {
+			t.Fatalf("Compile mode %s failed: %v", mode, err)
+		}
+		var modeDoc struct {
+			DNS struct {
+				FakeIPFilter []string `yaml:"fake-ip-filter"`
+			} `yaml:"dns"`
+		}
+		if err := yaml.Unmarshal(modeOut, &modeDoc); err != nil {
+			t.Fatalf("unmarshal mode %s failed: %v", mode, err)
+		}
+		if !slices.Equal(modeDoc.DNS.FakeIPFilter, []string{"only.example"}) {
+			t.Fatalf("expected fake-ip-filter untouched in %s mode, got %v", mode, modeDoc.DNS.FakeIPFilter)
+		}
+	}
+
+	// Preserve existing sniffer block untouched.
+	baseWithSniffer := sampleBaseYAML + "\nsniffer:\n  enable: false\n"
+	snifferOut, err := Compile([]byte(baseWithSniffer), Options{Mode: "rule", EnableTUN: true})
+	if err != nil {
+		t.Fatalf("Compile custom sniffer failed: %v", err)
+	}
+	var snifferDoc struct {
+		Sniffer struct {
+			Enable bool `yaml:"enable"`
+		} `yaml:"sniffer"`
+	}
+	if err := yaml.Unmarshal(snifferOut, &snifferDoc); err != nil {
+		t.Fatalf("unmarshal custom sniffer failed: %v", err)
+	}
+	if snifferDoc.Sniffer.Enable {
+		t.Fatalf("expected existing sniffer enable=false to be preserved")
+	}
+}
+

@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	CoreVersion      = "0.1.0"
+	CoreVersion      = "0.1.1"
 	globalProxyGroup = "GLOBAL"
 )
 
@@ -40,6 +40,10 @@ type Kernel interface {
 	CloseAllConnections() int
 	FlushDNS()
 	Delay(name, url string) (int, error)
+}
+
+type staleRemoteStopper interface {
+	StopStaleRemote()
 }
 
 // StubKernel is an in-memory Kernel implementation for scaffolding and tests.
@@ -286,6 +290,7 @@ func (c *Controller) loadPersisted() {
 
 	// Restore runtime preferences & clean up dirty system proxies left by a previous crash.
 	var rt persistedRuntimeState
+	cleanedSysProxy := false
 	if raw, err := os.ReadFile(c.runtimeStatePath()); err == nil {
 		if json.Unmarshal(raw, &rt) == nil {
 			if rt.Mode == string(v1.ModeRule) || rt.Mode == string(v1.ModeGlobal) {
@@ -301,11 +306,22 @@ func (c *Controller) loadPersisted() {
 				if err := c.sysProxy.DisableServices(rt.SysProxyServices); err != nil {
 					log.Printf("engine: crash cleanup of system proxy failed: %v", err)
 				}
+				cleanedSysProxy = true
 				rt.SysProxyServices = nil
 				if data, err := json.MarshalIndent(rt, "", "  "); err == nil {
 					_ = writeFileAtomicOwned(c.runtimeStatePath(), data, 0o600, c.ownerUID)
 				}
 			}
+		}
+	}
+	if !c.mobileMode {
+		if !cleanedSysProxy {
+			if err := c.sysProxy.Disable(); err != nil {
+				log.Printf("engine: startup residual system proxy cleanup failed: %v", err)
+			}
+		}
+		if stopper, ok := c.kernel.(staleRemoteStopper); ok {
+			stopper.StopStaleRemote()
 		}
 	}
 
@@ -939,10 +955,11 @@ func (c *Controller) UnbindAccount() v1.StateSnapshot {
 	defer c.sysProxyMu.Unlock()
 	c.mu.Lock()
 	wasTUN := c.connected && c.tunnelMode == v1.TunnelTUN && !c.mobileMode
-	_ = c.kernel.Stop()
 	c.connected = false
 	c.tunFD = 0
 	_ = c.syncSysProxyLocked()
+	c.saveRuntimeStateLocked()
+	_ = c.kernel.Stop()
 	c.account = persistedAccount{}
 	c.baseYAML = nil
 	c.groups = nil
@@ -1033,10 +1050,11 @@ func (c *Controller) Disconnect() v1.StateSnapshot {
 	defer c.sysProxyMu.Unlock()
 	c.mu.Lock()
 	wasTUN := c.connected && c.tunnelMode == v1.TunnelTUN && !c.mobileMode
-	_ = c.kernel.Stop()
 	c.connected = false
 	c.tunFD = 0
 	_ = c.syncSysProxyLocked()
+	c.saveRuntimeStateLocked()
+	_ = c.kernel.Stop()
 	c.saveRuntimeStateLocked()
 	chownTreeIfRoot(c.dataDir, c.ownerUID)
 	snap := c.snapshotLocked()

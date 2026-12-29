@@ -26,6 +26,7 @@ func main() {
 	kernelHelper := flag.Bool("kernel-helper", false, "Run strictly as the privileged TUN kernel RPC helper")
 	kernelHelperSocket := flag.String("kernel-helper-socket", "", "IPC endpoint of the decoupled privileged kernel helper")
 	legacySocket := flag.String("legacy-socket", "", "Optional legacy monolithic daemon endpoint for migration detection")
+	parentPID := flag.Int("parent-pid", 0, "Optional parent UI PID; exits cleanly when the parent process terminates")
 	flag.Parse()
 
 	defData, defSock := defaultPaths(*kernelHelper)
@@ -99,14 +100,27 @@ func main() {
 		log.Fatalf("chaka-daemon init failed: %v", err)
 	}
 
-	ctrl.StartBackground(ctx)
+	bgCtx, bgCancel := context.WithCancel(ctx)
+	defer bgCancel()
+	ctrl.StartBackground(bgCtx)
+
+	if *parentPID > 0 {
+		pid := *parentPID
+		go kernelrpc.WatchProcessExit(ctx, pid, func() {
+			log.Printf("chaka-daemon: parent process %d exited; shutting down cleanly", pid)
+			bgCancel()
+			stop()
+		})
+	}
 
 	srv := ipc.NewServer(ctrl)
+	srv.SetOnBeforeShutdown(bgCancel)
 	srv.SetOnShutdown(stop)
 	log.Printf("chaka-daemon %s (protocol %s, kernel=%s) listening on %s",
 		engine.CoreVersion, ctrl.Version().ProtocolVersion, ctrl.Version().KernelMode, *socketPath)
 	err = srv.ListenUnixWithOwner(ctx, *socketPath, *socketUID)
 	// Clean shutdown: stop background loops first, disconnect kernel, close connections, restore proxy.
+	bgCancel()
 	stop()
 	ctrl.Disconnect()
 	log.Printf("chaka-daemon shutdown complete")

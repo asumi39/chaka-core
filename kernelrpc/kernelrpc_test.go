@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -216,3 +217,66 @@ func TestKernelRPCErrorPropagation(t *testing.T) {
 		t.Fatalf("expected propagated delay error")
 	}
 }
+
+func TestOwnerPIDWatchdogStopsKernelOnOwnerExit(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "watch.sock")
+	fk := newFakeKernel()
+	srv := NewServer(fk, "v1.19.36", "0.1.1", dir, -1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.ListenUnixWithOwner(ctx, sock, -1)
+	}()
+	waitForSocket(t, sock)
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	// Spawn a short-lived process that has already exited before the watchdog fires.
+	cmd := exec.Command("sh", "-c", "exit 0")
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("spawn exited helper process: %v", err)
+	}
+	deadPID := cmd.Process.Pid
+
+	cli := NewClient(sock, "v1.19.36")
+	var out OKResult
+	if err := cli.call(context.Background(), "kernel.start", ConfigParams{YAML: []byte("mode: rule\n"), OwnerPID: deadPID}, &out, 5*time.Second); err != nil {
+		t.Fatalf("kernel.start with dead owner failed: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		fk.mu.Lock()
+		stops := fk.stopCount
+		fk.mu.Unlock()
+		if stops >= 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	fk.mu.Lock()
+	stops := fk.stopCount
+	fk.mu.Unlock()
+	if stops != 1 {
+		t.Fatalf("expected owner-PID watchdog to stop kernel exactly once, got %d", stops)
+	}
+
+	// Normal kernel.stop must cancel a live owner watcher cleanly without double-stopping.
+	if err := cli.call(context.Background(), "kernel.start", ConfigParams{YAML: []byte("mode: rule\n"), OwnerPID: os.Getpid()}, &out, 5*time.Second); err != nil {
+		t.Fatalf("kernel.start with live owner failed: %v", err)
+	}
+	if err := cli.Stop(); err != nil {
+		t.Fatalf("kernel.stop failed: %v", err)
+	}
+	fk.mu.Lock()
+	finalStops := fk.stopCount
+	fk.mu.Unlock()
+	if finalStops != 2 {
+		t.Fatalf("expected stopCount=2 after explicit Stop, got %d", finalStops)
+	}
+}
+

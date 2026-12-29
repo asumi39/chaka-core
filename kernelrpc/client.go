@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"sync/atomic"
 	"time"
 )
@@ -60,12 +61,12 @@ func (c *Client) Validate(cfgYAML []byte) error {
 
 func (c *Client) Start(cfgYAML []byte) error {
 	var out OKResult
-	return c.call(context.Background(), "kernel.start", ConfigParams{YAML: cfgYAML}, &out, 30*time.Second)
+	return c.call(context.Background(), "kernel.start", ConfigParams{YAML: cfgYAML, OwnerPID: os.Getpid()}, &out, 30*time.Second)
 }
 
 func (c *Client) Reload(cfgYAML []byte) error {
 	var out OKResult
-	return c.call(context.Background(), "kernel.reload", ConfigParams{YAML: cfgYAML}, &out, 30*time.Second)
+	return c.call(context.Background(), "kernel.reload", ConfigParams{YAML: cfgYAML, OwnerPID: os.Getpid()}, &out, 30*time.Second)
 }
 
 func (c *Client) Stop() error {

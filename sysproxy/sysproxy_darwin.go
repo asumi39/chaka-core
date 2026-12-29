@@ -117,8 +117,8 @@ func (d *DarwinManager) Disable() error {
 	for _, svc := range d.touched {
 		add(svc)
 	}
-	if active, err := d.activeServices(); err == nil {
-		for _, svc := range active {
+	if enabled, err := d.listEnabledServices(); err == nil {
+		for _, svc := range enabled {
 			if d.proxyMatches(svc, "-getwebproxy", "127.0.0.1", portStr) ||
 				d.proxyMatches(svc, "-getsecurewebproxy", "127.0.0.1", portStr) ||
 				d.proxyMatches(svc, "-getsocksfirewallproxy", "127.0.0.1", portStr) {
@@ -141,11 +141,17 @@ func (d *DarwinManager) TouchedServices() []string {
 	return slices.Clone(d.touched)
 }
 
-// DisableServices cleans up persisted dirty services and any active service still
-// pointing at localhost after an unclean shutdown.
+// DisableServices cleans up persisted dirty services and any enabled service still
+// pointing at Chaka's loopback port after an unclean shutdown.
 func (d *DarwinManager) DisableServices(services []string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+
+	port := d.lastPort
+	if port <= 0 {
+		port = DefaultMixedPort
+	}
+	portStr := strconv.Itoa(port)
 
 	targetSet := make(map[string]struct{}, len(services)+len(d.touched))
 	var targets []string
@@ -167,10 +173,11 @@ func (d *DarwinManager) DisableServices(services []string) error {
 	for _, svc := range d.touched {
 		add(svc)
 	}
-	if active, err := d.activeServices(); err == nil {
-		for _, svc := range active {
-			if d.isPointingToHost(svc, "-getwebproxy", "127.0.0.1") ||
-				d.isPointingToHost(svc, "-getsocksfirewallproxy", "127.0.0.1") {
+	if enabled, err := d.listEnabledServices(); err == nil {
+		for _, svc := range enabled {
+			if d.proxyMatches(svc, "-getwebproxy", "127.0.0.1", portStr) ||
+				d.proxyMatches(svc, "-getsecurewebproxy", "127.0.0.1", portStr) ||
+				d.proxyMatches(svc, "-getsocksfirewallproxy", "127.0.0.1", portStr) {
 				add(svc)
 			}
 		}
@@ -221,6 +228,9 @@ func (d *DarwinManager) disableListLocked(services []string) error {
 				firstErr = fmt.Errorf("networksetup %s %s off: %w (%s)", flag, svc, err, strings.TrimSpace(string(out)))
 			}
 		}
+		if out, err := d.runner.Run("networksetup", "-setproxybypassdomains", svc, "Empty"); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("networksetup -setproxybypassdomains %s Empty: %w (%s)", svc, err, strings.TrimSpace(string(out)))
+		}
 	}
 	return firstErr
 }
@@ -232,15 +242,6 @@ func (d *DarwinManager) proxyMatches(svc, flag, wantHost, wantPort string) bool 
 	}
 	enabled, server, port := parseProxyOutput(string(out))
 	return enabled && server == wantHost && port == wantPort
-}
-
-func (d *DarwinManager) isPointingToHost(svc, flag, host string) bool {
-	out, err := d.runner.Run("networksetup", flag, svc)
-	if err != nil {
-		return false
-	}
-	enabled, server, _ := parseProxyOutput(string(out))
-	return enabled && server == host
 }
 
 func parseProxyOutput(text string) (enabled bool, server, port string) {
@@ -267,13 +268,12 @@ func (d *DarwinManager) markTouchedLocked(svc string) {
 	d.touched = append(d.touched, svc)
 }
 
-func (d *DarwinManager) activeServices() ([]string, error) {
+func (d *DarwinManager) listEnabledServices() ([]string, error) {
 	out, err := d.runner.Run("networksetup", "-listallnetworkservices")
 	if err != nil {
 		return nil, fmt.Errorf("sysproxy: list network services: %w", err)
 	}
-	var candidates []string
-	var fallback []string
+	var services []string
 	for i, raw := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" || i == 0 && strings.HasPrefix(line, "An asterisk") {
@@ -282,13 +282,24 @@ func (d *DarwinManager) activeServices() ([]string, error) {
 		if strings.HasPrefix(line, "*") {
 			continue
 		}
-		fallback = append(fallback, line)
+		services = append(services, line)
+	}
+	return services, nil
+}
+
+func (d *DarwinManager) activeServices() ([]string, error) {
+	enabled, err := d.listEnabledServices()
+	if err != nil {
+		return nil, err
+	}
+	var candidates []string
+	for _, line := range enabled {
 		if isPrimaryService(line) {
 			candidates = append(candidates, line)
 		}
 	}
 	if len(candidates) == 0 {
-		candidates = fallback
+		candidates = enabled
 	}
 
 	var active []string
