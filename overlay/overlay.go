@@ -4,6 +4,7 @@ package overlay
 
 import (
 	"fmt"
+	"runtime"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -39,6 +40,7 @@ type Options struct {
 	MixedPort      int
 	EnableTUN      bool
 	TunFD          int // > 0 for Android/iOS VpnService/NEPacketTunnelProvider FD handoff
+	TunMTU         int // Optional MTU override for mobile FD handoff (defaults to 4064 on iOS, 9000 elsewhere)
 	ControllerAddr string
 	ActiveTailnet  *EmbeddedTailnet
 }
@@ -91,10 +93,18 @@ func Compile(baseYAML []byte, opts Options) ([]byte, error) {
 		// Keep tun: completely invariant across tailnet toggles and subscription reloads
 		// so mihomo's ReCreateTun sees tunConf.Equal(LastTunConf) == true and never
 		// closes the host-owned detached file descriptor.
+		mtu := opts.TunMTU
+		if mtu <= 0 {
+			if runtime.GOOS == "ios" {
+				mtu = 4064
+			} else {
+				mtu = 9000
+			}
+		}
 		setMapScalarTag(tunNode, "enable", "!!bool", "true")
 		setMapScalarTag(tunNode, "file-descriptor", "!!int", fmt.Sprintf("%d", opts.TunFD))
 		setMapScalar(tunNode, "stack", "gvisor")
-		setMapScalarTag(tunNode, "mtu", "!!int", "9000")
+		setMapScalarTag(tunNode, "mtu", "!!int", fmt.Sprintf("%d", mtu))
 		setMapScalarTag(tunNode, "auto-route", "!!bool", "false")
 		setMapScalarTag(tunNode, "auto-detect-interface", "!!bool", "false")
 		setMapScalarTag(tunNode, "strict-route", "!!bool", "false")

@@ -169,12 +169,17 @@ func ReconcileNetwork() {
 	}
 }
 
-// Shutdown cancels background loops and disconnects cleanly.
+// Shutdown cancels background loops, disconnects cleanly, and resets the
+// mobile singleton so a subsequent Init reloads fresh state from disk
+// (required for iOS Host App <-> NEPacketTunnelProvider handoff).
 func Shutdown() {
 	mu.Lock()
 	cancel := bgCancel
 	bgCancel = nil
 	c := ctrl
+	ctrl = nil
+	srv = nil
+	callback = nil
 	mu.Unlock()
 	if cancel != nil {
 		cancel()

@@ -258,3 +258,31 @@ func TestAndroidAPKSelectionAndSHA256(t *testing.T) {
 		t.Fatalf("android universal fallback mismatch: %+v", fbRes.Info)
 	}
 }
+
+func TestIOSIPASelectionAndSHA256(t *testing.T) {
+	ipaHash := "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/SHA256SUMS.txt" {
+			_, _ = w.Write([]byte(ipaHash + "  Chaka-0.3.0-ios-arm64-unsigned.ipa\n"))
+			return
+		}
+		_, _ = w.Write([]byte(`{
+			"tag_name": "v0.3.0",
+			"assets": [
+				{"name": "Chaka-0.3.0-ios-arm64-unsigned.ipa", "browser_download_url": "` + srv.URL + `/Chaka-0.3.0-ios-arm64-unsigned.ipa"},
+				{"name": "SHA256SUMS.txt", "browser_download_url": "` + srv.URL + `/SHA256SUMS.txt"}
+			]
+		}`))
+	}))
+	defer srv.Close()
+
+	res := NewClient().Check(context.Background(), CheckRequest{
+		CurrentVersion: "0.1.0",
+		Platform:       "ios-arm64",
+		FeedURL:        srv.URL,
+	})
+	if res.Info.DownloadURL != srv.URL+"/Chaka-0.3.0-ios-arm64-unsigned.ipa" || res.Info.SHA256 != ipaHash {
+		t.Fatalf("ios-arm64 mismatch: %+v", res.Info)
+	}
+}

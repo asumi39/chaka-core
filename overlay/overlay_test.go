@@ -357,4 +357,22 @@ func TestCompileMobileTunFDInvariant(t *testing.T) {
 		!slices.Contains(cfgOn.Rules, "IP-CIDR,10.20.0.0/16,"+wantName+",no-resolve") {
 		t.Fatalf("expected tailnet rules injected in mobile FD mode, got %v", cfgOn.Rules)
 	}
+
+	iosYAML, err := Compile([]byte(sampleBaseYAML), Options{
+		Mode:      "rule",
+		MixedPort: 7893,
+		EnableTUN: true,
+		TunFD:     42,
+		TunMTU:    4064,
+	})
+	if err != nil {
+		t.Fatalf("Compile mobile explicit TunMTU failed: %v", err)
+	}
+	var iosMap map[string]any
+	if err := yaml.Unmarshal([]byte(extractTUN(iosYAML)), &iosMap); err != nil {
+		t.Fatalf("unmarshal ios tun map: %v", err)
+	}
+	if iosMap["mtu"] != 4064 {
+		t.Fatalf("expected explicit mtu 4064, got %#v", iosMap["mtu"])
+	}
 }

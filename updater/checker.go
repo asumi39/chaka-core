@@ -347,6 +347,8 @@ func pickGitHubAsset(assets []struct {
 		prefs = []string{".zip", ".exe", ".msi"}
 	case "android":
 		prefs = []string{".apk"}
+	case "ios":
+		prefs = []string{".ipa", ".zip"}
 	default:
 		prefs = []string{".tar.gz", ".appimage", ".deb", ".zip"}
 	}
