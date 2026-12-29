@@ -35,7 +35,7 @@ The Chaka backend Clash YAML ships safe bypass defaults for third-party Clash cl
 - Zero hardcoded backend domains: clients onboard via `chaka://auth?base=<origin>&token=<token>` links or explicit subscription URLs carrying the server origin.
 - Native endpoints:
   - `GET /sub/<token>/chaka/bootstrap` — returns user metadata, structured node groups, config ETag, and optional `api_base` / `fallback_bases` for silent domain migration.
-  - `GET /sub/<token>/chaka/config` — fetches Clash YAML with `User-Agent: Chaka/0.2.0 (<os>) mihomo/1.19.36`, `If-None-Match` ETag caching, and `subscription-userinfo` quota headers.
+  - `GET /sub/<token>/chaka/config` — fetches Clash YAML with `User-Agent: Chaka/0.1.0 (<os>) mihomo/1.19.36`, `If-None-Match` ETag caching, and `subscription-userinfo` quota headers.
   - `GET /sub/<token>/diag/ping` — quick connection and exit-IP health check.
 - Supports HTTP `308` permanent redirects, probe-before-commit `api_base` migration, and automatic failover across `fallback_bases`.
 

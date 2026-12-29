@@ -8,9 +8,9 @@
 
 | Repository | Visibility | Stack | Status |
 | --- | --- | --- | --- |
-| `asumi39/chaka-core` | Public (MIT) | Go 1.24 · `mihomo v1.19.36` · `sing-tun@v0.4.30` | **Production · `v0.2.0`** |
-| `asumi39/chaka-macos` | Public (MIT) | SwiftPM · SwiftUI · AppKit · WKWebView | **Production · `v0.2.0`** |
-| `asumi39/chaka-windows` | Public (MIT) | .NET 8 · WinUI 3 (`ARM64` + `x64`) · WebView2 | **Preview · `v0.2.0`** |
+| `asumi39/chaka-core` | Public (MIT) | Go 1.24 · `mihomo v1.19.36` · `sing-tun@v0.4.30` | **Production · `v0.1.0`** |
+| `asumi39/chaka-macos` | Public (MIT) | SwiftPM · SwiftUI · AppKit · WKWebView | **Production · `v0.1.0`** |
+| `asumi39/chaka-windows` | Public (MIT) | .NET 8 · WinUI 3 (`ARM64` + `x64`) · WebView2 · Inno Setup 6 | **Preview · `v0.1.0`** |
 | `asumi39/chaka-linux` | Public (MIT) | Rust · GTK4 / Libadwaita · systemd | Scaffold |
 | `asumi39/chaka-android` | Public (MIT) | Kotlin · Jetpack Compose · VpnService | Scaffold |
 | `asumi39/chaka-ios` | Public (MIT) | SwiftUI · `NEPacketTunnelProvider` | Reserved scaffold |
@@ -86,7 +86,7 @@ GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build -tags with_gvisor -trimpath -ld
 
 ## Current Status & Next Steps
 
-- **HEAD status**: `v0.2.0` released; Windows native support (`d43e504`) complete and consumed by `chaka-windows` `v0.2.0` (`ARM64` + `x64`).
+- **HEAD status**: `v0.1.0` unified release baseline across `chaka-core`, `chaka-macos`, and `chaka-windows` (`ARM64` + `x64`, Inno Setup installer + portable zip).
 - **Next steps**:
   - Address any real-device feedback from Windows ARM64 testing (`ChakaKernelHelper` SCM service, WinINet proxy cleanup, `DnsFlushResolverCache`).
   - Keep `mobile/` API surface ready for `chaka-android` (`ChakaCore.aar`) and `chaka-ios` (`ChakaCore.xcframework`).
