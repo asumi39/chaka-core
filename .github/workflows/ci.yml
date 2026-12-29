@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  CHAKA_VERSION: "0.1.2"
+  CHAKA_VERSION: "0.1.3"
 
 jobs:
   build:
@@ -163,10 +163,9 @@ jobs:
           notes = f"""## Highlights
 
           - **Patch release `v{ver}`** (major.minor compatible with `0.1.x` clients — no version bump required in untouched client repositories).
-          - **Windows system proxy cleanup fix**: Uses WinINet `INTERNET_OPTION_PER_CONNECTION_OPTION` to synchronize `Connections\\DefaultConnectionSettings`, clears `ProxyServer` and `ProxyOverride` when matching Chaka's port (even if `ProxyEnable` is already `0`), and disables the system proxy **before** stopping the kernel during disconnect and unbind.
-          - **macOS system proxy cleanup fix**: Scans all enabled network services (including disconnected interfaces), matches web/secure-web/SOCKS strictly on Chaka's loopback port (leaving foreign ports untouched), and clears custom bypass domains (`networksetup -setproxybypassdomains <svc> Empty`).
-          - **Orphaned TUN / daemon protection**: Adds owner-PID watchdog in `ChakaKernelHelper` (`HelperVersion = 1.2`), `--parent-pid` watchdog in `chaka-daemon`, background-loop cancellation before `core.shutdown` disconnect, and startup cleanup for stale proxies and orphaned kernel helpers.
-          - **TUN Fake-IP compatibility**: Merges Steam, Epic, Windows NCSI, Apple connectivity/NTP, and LAN exemptions into `dns.fake-ip-filter` (blacklist mode) and injects a default `sniffer` block when missing so desktop apps retain real IPs after disconnecting.
+          - **Static `SMAppService.daemon` support (`HelperVersion = 1.3`)**: Added kernel-verified peer UID authorization (`LOCAL_PEERCRED` on Darwin, `SO_PEERCRED` on Linux) and `0666` static root socket handling when `--socket-uid` is omitted, enabling static code-signed macOS `Contents/Library/LaunchDaemons/*.kernel.plist` bundles.
+          - **Dynamic per-request `DataDir` propagation**: Added optional `dataDir` in `kernelrpc.ConfigParams`, `Client.SetDataDir`, `HybridKernel.SetDataDir`, and `MihomoKernel.SetHomeDir` with strict absolute-path, non-symlink, and peer-UID directory ownership validation.
+          - **Safety & daemon hygiene**: Hardened `chownMihomoArtifacts` to skip symlinks and use `os.Lchown`, and switched Unix `--kernel-helper` `defaultPaths` to absolute system paths when `$HOME` is unset under `launchd` (on top of `v0.1.2` updater guards and `v0.1.1` WinINet/macOS cleanup).
           - **Embedded `MetaCubeX/mihomo` `v1.19.36`** built with `CGO_ENABLED=0 -tags with_gvisor -trimpath -ldflags "-s -w"`.
           - **Zero hardcoded backend domains**: dynamic `chaka://auth?base=<origin>&token=<token>` onboarding, HTTP `308` handling, probe-before-commit `api_base` migration, and `fallback_bases` failover.
 
