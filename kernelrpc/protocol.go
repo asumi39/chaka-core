@@ -19,7 +19,7 @@ const (
 	// Bump it ONLY when kernelrpc or the mihomo kernel wrapper changes in a way that
 	// requires reinstalling the root helper (it triggers an admin-approved upgrade).
 	// Control-plane-only changes must NOT bump it.
-	HelperVersion = "1.2"
+	HelperVersion = "1.3"
 )
 
 // Kernel is the minimal runtime interface exposed by the privileged helper.
@@ -82,6 +82,7 @@ func (e *RPCError) Error() string {
 type ConfigParams struct {
 	YAML     []byte `json:"yaml"`
 	OwnerPID int    `json:"ownerPid,omitempty"`
+	DataDir  string `json:"dataDir,omitempty"`
 }
 
 type ModeParams struct {

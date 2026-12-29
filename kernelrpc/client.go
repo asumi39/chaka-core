@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -17,6 +18,9 @@ type Client struct {
 	dialTimeout   time.Duration
 	callTimeout   time.Duration
 	seq           atomic.Uint64
+
+	mu      sync.RWMutex
+	dataDir string
 }
 
 // NewClient creates a kernelrpc Client targeting socketPath.
@@ -27,6 +31,25 @@ func NewClient(socketPath, mihomoVersion string) *Client {
 		dialTimeout:   time.Second,
 		callTimeout:   10 * time.Second,
 	}
+}
+
+// SetDataDir configures the user data directory sent on validate/start/reload calls.
+func (c *Client) SetDataDir(dir string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.dataDir = dir
+	c.mu.Unlock()
+}
+
+func (c *Client) getDataDir() string {
+	if c == nil {
+		return ""
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.dataDir
 }
 
 // SocketPath returns the configured Unix socket path.
@@ -56,17 +79,17 @@ func (c *Client) HelperInfo(ctx context.Context) (Info, error) {
 
 func (c *Client) Validate(cfgYAML []byte) error {
 	var out OKResult
-	return c.call(context.Background(), "kernel.validate", ConfigParams{YAML: cfgYAML}, &out, 30*time.Second)
+	return c.call(context.Background(), "kernel.validate", ConfigParams{YAML: cfgYAML, DataDir: c.getDataDir()}, &out, 30*time.Second)
 }
 
 func (c *Client) Start(cfgYAML []byte) error {
 	var out OKResult
-	return c.call(context.Background(), "kernel.start", ConfigParams{YAML: cfgYAML, OwnerPID: os.Getpid()}, &out, 30*time.Second)
+	return c.call(context.Background(), "kernel.start", ConfigParams{YAML: cfgYAML, OwnerPID: os.Getpid(), DataDir: c.getDataDir()}, &out, 30*time.Second)
 }
 
 func (c *Client) Reload(cfgYAML []byte) error {
 	var out OKResult
-	return c.call(context.Background(), "kernel.reload", ConfigParams{YAML: cfgYAML, OwnerPID: os.Getpid()}, &out, 30*time.Second)
+	return c.call(context.Background(), "kernel.reload", ConfigParams{YAML: cfgYAML, OwnerPID: os.Getpid(), DataDir: c.getDataDir()}, &out, 30*time.Second)
 }
 
 func (c *Client) Stop() error {

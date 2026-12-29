@@ -30,8 +30,13 @@ func listenSocket(addr string, socketUID int) (net.Listener, func(), error) {
 			_ = os.Remove(addr)
 			return nil, nil, fmt.Errorf("kernelrpc: chown socket %s to uid %d: %w", addr, socketUID, err)
 		}
+		_ = os.Chmod(addr, 0o600)
+	} else if IsPrivileged() {
+		// Static SMAppService.daemon mode has no baked-in --socket-uid; Accept() enforces peer UID filtering.
+		_ = os.Chmod(addr, 0o666)
+	} else {
+		_ = os.Chmod(addr, 0o600)
 	}
-	_ = os.Chmod(addr, 0o600)
 	cleanup := func() {
 		_ = os.Remove(addr)
 	}

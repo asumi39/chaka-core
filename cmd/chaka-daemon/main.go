@@ -80,7 +80,9 @@ func main() {
 			log.Fatalf("chaka-daemon mihomo init failed: %v", err)
 		}
 		if *kernelHelperSocket != "" {
-			kernel = engine.NewHybridKernel(mk, *kernelHelperSocket, *legacySocket, kernelrpc.ExecutableSHA256())
+			hk := engine.NewHybridKernel(mk, *kernelHelperSocket, *legacySocket, kernelrpc.ExecutableSHA256())
+			hk.SetDataDir(*dataDir)
+			kernel = hk
 		} else {
 			kernel = mk
 		}

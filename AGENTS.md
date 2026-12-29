@@ -8,7 +8,7 @@
 
 | Repository | Visibility | Stack | Status |
 | --- | --- | --- | --- |
-| `asumi39/chaka-core` | Public (MIT) | Go 1.24 · `mihomo v1.19.36` · `sing-tun@v0.4.30` | **Production · `v0.1.2`** |
+| `asumi39/chaka-core` | Public (MIT) | Go 1.24 · `mihomo v1.19.36` · `sing-tun@v0.4.30` | **Production · `v0.1.3`** |
 | `asumi39/chaka-macos` | Public (MIT) | SwiftPM · SwiftUI · AppKit · WKWebView | **Production · `v0.1.1`** |
 | `asumi39/chaka-windows` | Public (MIT) | .NET 8 · WinUI 3 (`ARM64` + `x64`) · WebView2 · Inno Setup 6 | **Preview · `v0.1.1`** |
 | `asumi39/chaka-linux` | Public (MIT) | Rust · GTK4 / Libadwaita · systemd | Scaffold |
@@ -39,7 +39,7 @@
 
 - `cmd/chaka-daemon/`: Daemon entrypoint (`main.go`) plus Windows SCM service host (`service_windows.go`, `service_other.go`) for `ChakaKernelHelper`.
 - `protocol/v1/`: Stable client-daemon JSON-RPC contract (`types.go`, `SPEC.md`). Includes `VersionInfo.{BinarySHA256,PID}`, `StateSnapshot.Helper`, `core.shutdown`, and `UpdateInfo`.
-- `kernelrpc/`: Frozen privileged helper RPC (`ProtocolVersion = "1.0"`, `HelperVersion = "1.2"`, owner-PID watchdog `watch_windows.go`/`watch_other.go`):
+- `kernelrpc/`: Frozen privileged helper RPC (`ProtocolVersion = "1.0"`, `HelperVersion = "1.3"`, owner-PID watchdog `watch_windows.go`/`watch_other.go`):
   - `protocol.go`, `server.go`, `client.go`
   - Dual transport: `transport_unix.go` (`AF_UNIX`) and `transport_windows.go` (Named Pipe via `go-winio`)
   - Privilege check: `priv_unix.go` and `priv_windows.go` (`IsElevated()`)
@@ -82,12 +82,12 @@ GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build -tags with_gvisor -trimpath -ld
 3. **Always clear untracked loopback proxy entries on disable**: `DarwinManager.Disable()` also clears active interfaces pointing at Chaka's proxy port (`127.0.0.1:7893`) without disturbing unrelated ports (e.g. `7890`).
 4. **macOS `AF_UNIX` 104-byte socket path limit**: `t.TempDir()` is too long on macOS; use `os.MkdirTemp("/tmp", "ck-*")` in socket tests.
 5. **Never pipe `go test` into `grep` without `set -euo pipefail`**: Doing so masks test failures and race detector exits.
-6. **Do not bump `kernelrpc.HelperVersion` for UI-only or control-plane changes**: Only bump `HelperVersion` (currently `"1.2"`) when the privileged helper binary's behavior or RPC contract actually changes.
+6. **Do not bump `kernelrpc.HelperVersion` for UI-only or control-plane changes**: Only bump `HelperVersion` (currently `"1.3"`) when the privileged helper binary's behavior or RPC contract actually changes.
 7. **`sing-tun@v0.4.30` embeds `wintun.dll` for both `amd64` and `arm64`**: No external `wintun.dll` needs to be shipped with Windows builds.
 
 ## Current Status & Next Steps
 
-- **HEAD status**: `v0.1.2` patch release — cross-OS GitHub release asset rejection and non-Android arch conflict guards in `updater/checker.go`, plus preserving client version/platform across background update checks and cache lookups in `engine/update.go` (on top of `v0.1.1` WinINet/macOS cleanup and `HelperVersion = "1.2"` watchdogs).
+- **HEAD status**: `v0.1.3` patch release — adds kernel-verified peer UID authorization (`LOCAL_PEERCRED` / `SO_PEERCRED`) and dynamic per-request `DataDir` propagation in `kernelrpc` (`HelperVersion = "1.3"`) so static macOS `SMAppService.daemon` plists work without baked-in user paths or UIDs, plus symlink-safe `os.Lchown` cleanup and absolute Unix kernel-helper `defaultPaths` (on top of `v0.1.2` updater asset guards).
 - **Next steps**:
   - Address any real-device feedback from Windows ARM64 testing (`ChakaKernelHelper` SCM service, WinINet proxy cleanup, `DnsFlushResolverCache`).
   - Keep `mobile/` API surface ready for `chaka-android` (`ChakaCore.aar`) and `chaka-ios` (`ChakaCore.xcframework`).

@@ -6,9 +6,16 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 )
 
-func defaultPaths(_ bool) (dataDir, sock string) {
+func defaultPaths(kernelHelper bool) (dataDir, sock string) {
+	if kernelHelper {
+		if runtime.GOOS == "darwin" {
+			return "/Library/Application Support/Chaka/kernel", "/var/run/chaka-kernel.sock"
+		}
+		return "/var/lib/chaka", "/var/run/chaka-kernel.sock"
+	}
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".local", "share", "chaka"), filepath.Join(os.TempDir(), "chaka.sock")
 }

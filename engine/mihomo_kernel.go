@@ -47,6 +47,22 @@ func NewMihomoKernel(homeDir string) (*MihomoKernel, error) {
 	return &MihomoKernel{homeDir: homeDir}, nil
 }
 
+// SetHomeDir updates mihomo's home directory so static privileged helpers can
+// serve the active desktop user's isolated state and tailnets directory.
+func (m *MihomoKernel) SetHomeDir(dir string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if dir == "" || dir == m.homeDir {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("mihomo: mkdir homeDir: %w", err)
+	}
+	constant.SetHomeDir(dir)
+	m.homeDir = dir
+	return nil
+}
+
 // SetMobileMode marks this kernel as running inside a mobile VPN extension
 // (Android VpnService / iOS NEPacketTunnelProvider) where FD-backed TUN does not
 // require root privileges and OS DNS flushing is handled by the host platform.

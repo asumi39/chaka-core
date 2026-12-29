@@ -11,9 +11,14 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 )
+
+type homeDirSetter interface {
+	SetHomeDir(dir string) error
+}
 
 // Server exposes a Kernel exclusively over a local Unix domain socket.
 type Server struct {
@@ -23,10 +28,12 @@ type Server struct {
 	dataDir       string
 	socketUID     int
 
-	mu          sync.Mutex
-	running     bool
-	watchCancel context.CancelFunc
-	runGen      uint64
+	mu            sync.Mutex
+	running       bool
+	activeDataDir string
+	activeUID     int
+	watchCancel   context.CancelFunc
+	runGen        uint64
 }
 
 // NewServer constructs a kernelrpc Server wrapping kernel.
@@ -37,11 +44,41 @@ func NewServer(kernel Kernel, mihomoVersion, coreVersion, dataDir string, socket
 		coreVersion:   coreVersion,
 		dataDir:       dataDir,
 		socketUID:     socketUID,
+		activeDataDir: dataDir,
+		activeUID:     socketUID,
+	}
+}
+
+func isAllowedPeerUID(goos string, socketUID int, privileged bool, peerUID int, hasPeerCred bool) bool {
+	if !privileged {
+		return true
+	}
+	if !hasPeerCred {
+		// Named Pipe security descriptor restricts access on Windows; fail closed on Unix.
+		return goos == "windows"
+	}
+	if peerUID == 0 {
+		return true
+	}
+	if socketUID >= 0 {
+		return peerUID == socketUID
+	}
+	switch goos {
+	case "darwin":
+		return peerUID >= 500 && peerUID != 65534
+	case "linux":
+		return peerUID >= 1000 && peerUID != 65534
+	default:
+		return false
 	}
 }
 
 // Dispatch executes a single kernelrpc request envelope and returns a Response.
 func (s *Server) Dispatch(raw []byte) (resp Response) {
+	return s.dispatchWithPeer(raw, -1, false)
+}
+
+func (s *Server) dispatchWithPeer(raw []byte, peerUID int, hasPeerCred bool) (resp Response) {
 	var req Request
 	defer func() {
 		if r := recover(); r != nil {
@@ -88,6 +125,9 @@ func (s *Server) Dispatch(raw []byte) (resp Response) {
 		if err := decodeParams(req.Params, &p); err != nil {
 			return errResp(req.ID, "bad_params", err.Error())
 		}
+		if _, _, err := s.applyRequestDataDir(p.DataDir, peerUID, hasPeerCred); err != nil {
+			return errResp(req.ID, "invalid_data_dir", err.Error())
+		}
 		if err := s.kernel.Validate(p.YAML); err != nil {
 			return errResp(req.ID, "validate_failed", err.Error())
 		}
@@ -97,38 +137,52 @@ func (s *Server) Dispatch(raw []byte) (resp Response) {
 		if err := decodeParams(req.Params, &p); err != nil {
 			return errResp(req.ID, "bad_params", err.Error())
 		}
+		effDir, effUID, err := s.applyRequestDataDir(p.DataDir, peerUID, hasPeerCred)
+		if err != nil {
+			return errResp(req.ID, "invalid_data_dir", err.Error())
+		}
 		if err := s.kernel.Start(p.YAML); err != nil {
 			return errResp(req.ID, "start_failed", err.Error())
 		}
 		s.mu.Lock()
 		s.running = true
+		s.activeDataDir = effDir
+		s.activeUID = effUID
 		s.armOwnerWatchLocked(p.OwnerPID)
 		s.mu.Unlock()
-		chownMihomoArtifacts(s.dataDir, s.socketUID)
+		chownMihomoArtifacts(effDir, effUID)
 		return ok(OKResult{OK: true})
 	case "kernel.reload":
 		var p ConfigParams
 		if err := decodeParams(req.Params, &p); err != nil {
 			return errResp(req.ID, "bad_params", err.Error())
 		}
+		effDir, effUID, err := s.applyRequestDataDir(p.DataDir, peerUID, hasPeerCred)
+		if err != nil {
+			return errResp(req.ID, "invalid_data_dir", err.Error())
+		}
 		if err := s.kernel.Reload(p.YAML); err != nil {
 			return errResp(req.ID, "reload_failed", err.Error())
 		}
 		s.mu.Lock()
+		s.activeDataDir = effDir
+		s.activeUID = effUID
 		if p.OwnerPID > 0 {
 			s.armOwnerWatchLocked(p.OwnerPID)
 		}
 		s.mu.Unlock()
-		chownMihomoArtifacts(s.dataDir, s.socketUID)
+		chownMihomoArtifacts(effDir, effUID)
 		return ok(OKResult{OK: true})
 	case "kernel.stop":
 		s.mu.Lock()
 		wasRunning := s.running
+		effDir := s.activeDataDir
+		effUID := s.activeUID
 		s.cancelOwnerWatchLocked()
 		s.running = false
 		s.mu.Unlock()
 		err := s.kernel.Stop()
-		chownMihomoArtifacts(s.dataDir, s.socketUID)
+		chownMihomoArtifacts(effDir, effUID)
 		if wasRunning {
 			FlushSystemDNSCache()
 		}
@@ -174,6 +228,44 @@ func (s *Server) Dispatch(raw []byte) (resp Response) {
 	}
 }
 
+func (s *Server) applyRequestDataDir(reqDataDir string, peerUID int, hasPeerCred bool) (string, int, error) {
+	effUID := -1
+	if s.socketUID >= 0 {
+		effUID = s.socketUID
+	} else if hasPeerCred && peerUID > 0 {
+		effUID = peerUID
+	}
+	if reqDataDir == "" {
+		return s.dataDir, effUID, nil
+	}
+	if !filepath.IsAbs(reqDataDir) {
+		return "", -1, fmt.Errorf("dataDir must be an absolute path")
+	}
+	clean := filepath.Clean(reqDataDir)
+	if clean == "/" {
+		return "", -1, fmt.Errorf("dataDir cannot be root directory")
+	}
+	info, err := os.Lstat(clean)
+	if err != nil {
+		return "", -1, fmt.Errorf("stat dataDir: %w", err)
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return "", -1, fmt.Errorf("dataDir must be a non-symlink directory")
+	}
+	if IsPrivileged() && hasPeerCred && peerUID > 0 {
+		dirUID, ok := statDirUID(clean)
+		if !ok || dirUID != peerUID {
+			return "", -1, fmt.Errorf("dataDir owner does not match caller uid %d", peerUID)
+		}
+	}
+	if setter, ok := s.kernel.(homeDirSetter); ok {
+		if err := setter.SetHomeDir(clean); err != nil {
+			return "", -1, fmt.Errorf("set kernel homeDir: %w", err)
+		}
+	}
+	return clean, effUID, nil
+}
+
 func (s *Server) cancelOwnerWatchLocked() {
 	if s.watchCancel != nil {
 		s.watchCancel()
@@ -201,6 +293,8 @@ func (s *Server) stopForDeadOwner(gen uint64, pid int) {
 		s.mu.Unlock()
 		return
 	}
+	effDir := s.activeDataDir
+	effUID := s.activeUID
 	s.cancelOwnerWatchLocked()
 	s.running = false
 	s.mu.Unlock()
@@ -208,7 +302,7 @@ func (s *Server) stopForDeadOwner(gen uint64, pid int) {
 	log.Printf("kernelrpc: owner process %d exited; stopping orphaned kernel", pid)
 	_ = s.kernel.Stop()
 	FlushSystemDNSCache()
-	chownMihomoArtifacts(s.dataDir, s.socketUID)
+	chownMihomoArtifacts(effDir, effUID)
 }
 
 // ListenUnixWithOwner serves kernelrpc over socketPath (Unix socket or Windows Named Pipe) until ctx is canceled.
@@ -222,6 +316,8 @@ func (s *Server) ListenUnixWithOwner(ctx context.Context, socketPath string, soc
 		cleanup()
 		s.mu.Lock()
 		wasRunning := s.running
+		effDir := s.activeDataDir
+		effUID := s.activeUID
 		s.cancelOwnerWatchLocked()
 		s.running = false
 		s.mu.Unlock()
@@ -229,7 +325,7 @@ func (s *Server) ListenUnixWithOwner(ctx context.Context, socketPath string, soc
 			_ = s.kernel.Stop()
 			FlushSystemDNSCache()
 		}
-		chownMihomoArtifacts(s.dataDir, s.socketUID)
+		chownMihomoArtifacts(effDir, effUID)
 	}()
 
 	go func() {
@@ -245,11 +341,16 @@ func (s *Server) ListenUnixWithOwner(ctx context.Context, socketPath string, soc
 			}
 			continue
 		}
-		go s.handleConn(conn)
+		peerUID, hasCred := connPeerUID(conn)
+		if !isAllowedPeerUID(runtime.GOOS, s.socketUID, IsPrivileged(), peerUID, hasCred) {
+			_ = conn.Close()
+			continue
+		}
+		go s.handleConn(conn, peerUID, hasCred)
 	}
 }
 
-func (s *Server) handleConn(conn net.Conn) {
+func (s *Server) handleConn(conn net.Conn, peerUID int, hasPeerCred bool) {
 	defer conn.Close()
 	scanner := bufio.NewScanner(conn)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
@@ -263,7 +364,7 @@ func (s *Server) handleConn(conn net.Conn) {
 		if len(line) == 0 {
 			continue
 		}
-		resp := s.Dispatch(line)
+		resp := s.dispatchWithPeer(line, peerUID, hasPeerCred)
 		_ = conn.SetWriteDeadline(time.Now().Add(45 * time.Second))
 		if err := enc.Encode(resp); err != nil {
 			return
@@ -278,19 +379,19 @@ func chownMihomoArtifacts(dataDir string, uid int) {
 		return
 	}
 	tailnetsDir := filepath.Join(dataDir, "tailnets")
-	if info, err := os.Stat(tailnetsDir); err == nil && info.IsDir() {
-		_ = filepath.WalkDir(tailnetsDir, func(p string, _ fs.DirEntry, err error) error {
-			if err != nil {
+	if info, err := os.Lstat(tailnetsDir); err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+		_ = filepath.WalkDir(tailnetsDir, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.Type()&os.ModeSymlink != 0 {
 				return nil
 			}
-			_ = os.Chown(p, uid, -1)
+			_ = os.Lchown(p, uid, -1)
 			return nil
 		})
 	}
 	for _, name := range []string{"cache.db", "geoip.metadb", "geosite.dat"} {
 		p := filepath.Join(dataDir, name)
-		if _, err := os.Stat(p); err == nil {
-			_ = os.Chown(p, uid, -1)
+		if info, err := os.Lstat(p); err == nil && info.Mode()&os.ModeSymlink == 0 {
+			_ = os.Lchown(p, uid, -1)
 		}
 	}
 }

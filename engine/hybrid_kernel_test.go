@@ -24,6 +24,7 @@ type mockHelperServer struct {
 	stopCount  int
 	reloadCnt  int
 	running    bool
+	dataDirs   []string
 }
 
 func startMockHelper(t *testing.T, sock string, initial kernelrpc.Info) *mockHelperServer {
@@ -72,16 +73,27 @@ func (m *mockHelperServer) handle(conn net.Conn) {
 			m.mu.Unlock()
 			result = inf
 		case "kernel.validate":
+			var p kernelrpc.ConfigParams
+			_ = json.Unmarshal(req.Params, &p)
+			m.mu.Lock()
+			m.dataDirs = append(m.dataDirs, "validate:"+p.DataDir)
+			m.mu.Unlock()
 			result = kernelrpc.OKResult{OK: true}
 		case "kernel.start":
+			var p kernelrpc.ConfigParams
+			_ = json.Unmarshal(req.Params, &p)
 			m.mu.Lock()
 			m.startCount++
 			m.running = true
+			m.dataDirs = append(m.dataDirs, "start:"+p.DataDir)
 			m.mu.Unlock()
 			result = kernelrpc.OKResult{OK: true}
 		case "kernel.reload":
+			var p kernelrpc.ConfigParams
+			_ = json.Unmarshal(req.Params, &p)
 			m.mu.Lock()
 			m.reloadCnt++
+			m.dataDirs = append(m.dataDirs, "reload:"+p.DataDir)
 			m.mu.Unlock()
 			result = kernelrpc.OKResult{OK: true}
 		case "kernel.stop":
@@ -284,5 +296,48 @@ func TestControllerSnapshotIncludesHelperAndVersionHash(t *testing.T) {
 	snap := ctrl.Snapshot()
 	if snap.Helper == nil || snap.Helper.Status != v1.HelperNotInstalled {
 		t.Fatalf("expected Helper.Status=not_installed in snapshot, got %+v", snap.Helper)
+	}
+}
+
+func TestHybridKernelPropagatesDataDir(t *testing.T) {
+	dir := shortTempDir(t)
+	userData := filepath.Join(dir, "user-data")
+	helperSock := filepath.Join(dir, "kernel.sock")
+	mock := startMockHelper(t, helperSock, kernelrpc.Info{
+		ProtocolVersion: kernelrpc.ProtocolVersion,
+		HelperVersion:   kernelrpc.HelperVersion,
+		MihomoVersion:   MihomoVersion,
+		BinarySHA256:    "sha-ok",
+		Privileged:      true,
+	})
+	hk := NewHybridKernel(NewStubKernel(), helperSock, "", "sha-ok")
+	hk.SetDataDir(userData)
+	hk.SetTargetTUN(true)
+
+	if err := hk.Validate([]byte("mode: rule\n")); err != nil {
+		t.Fatalf("Validate failed: %v", err)
+	}
+	if err := hk.Start([]byte("mode: rule\n")); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if err := hk.Reload([]byte("mode: global\n")); err != nil {
+		t.Fatalf("Reload failed: %v", err)
+	}
+
+	mock.mu.Lock()
+	got := append([]string(nil), mock.dataDirs...)
+	mock.mu.Unlock()
+	want := []string{
+		"validate:" + userData,
+		"start:" + userData,
+		"reload:" + userData,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("dataDirs = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("dataDirs[%d] = %q, want %q (all=%v)", i, got[i], want[i], got)
+		}
 	}
 }

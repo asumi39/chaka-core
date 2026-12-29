@@ -280,3 +280,108 @@ func TestOwnerPIDWatchdogStopsKernelOnOwnerExit(t *testing.T) {
 	}
 }
 
+type homeTrackingKernel struct {
+	*fakeKernel
+	homeDir string
+}
+
+func (h *homeTrackingKernel) SetHomeDir(dir string) error {
+	h.mu.Lock()
+	h.homeDir = dir
+	h.mu.Unlock()
+	return nil
+}
+
+func TestIsAllowedPeerUID(t *testing.T) {
+	cases := []struct {
+		name       string
+		goos       string
+		socketUID  int
+		privileged bool
+		peerUID    int
+		hasCred    bool
+		want       bool
+	}{
+		{"unprivileged allows all", "darwin", -1, false, 100, false, true},
+		{"windows allows without peer cred", "windows", -1, true, -1, false, true},
+		{"unix fails closed without peer cred", "darwin", -1, true, -1, false, false},
+		{"root always allowed", "darwin", -1, true, 0, true, true},
+		{"explicit socketUID match", "darwin", 501, true, 501, true, true},
+		{"explicit socketUID mismatch", "darwin", 501, true, 502, true, false},
+		{"darwin desktop user allowed", "darwin", -1, true, 501, true, true},
+		{"darwin system daemon rejected", "darwin", -1, true, 200, true, false},
+		{"darwin nobody 65534 rejected", "darwin", -1, true, 65534, true, false},
+		{"darwin nobody -2 rejected", "darwin", -1, true, -2, true, false},
+		{"linux desktop user allowed", "linux", -1, true, 1000, true, true},
+		{"linux system daemon rejected", "linux", -1, true, 501, true, false},
+		{"linux nobody 65534 rejected", "linux", -1, true, 65534, true, false},
+		{"other unix rejected", "freebsd", -1, true, 1000, true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := isAllowedPeerUID(tc.goos, tc.socketUID, tc.privileged, tc.peerUID, tc.hasCred)
+			if got != tc.want {
+				t.Fatalf("isAllowedPeerUID(%q, %d, %v, %d, %v) = %v, want %v",
+					tc.goos, tc.socketUID, tc.privileged, tc.peerUID, tc.hasCred, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestKernelRPCDynamicDataDir(t *testing.T) {
+	base := t.TempDir()
+	userDir := filepath.Join(base, "user-data")
+	if err := os.MkdirAll(userDir, 0o700); err != nil {
+		t.Fatalf("mkdir userDir: %v", err)
+	}
+	linkDir := filepath.Join(base, "link-data")
+	if err := os.Symlink(userDir, linkDir); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	sock := filepath.Join(base, "dyn.sock")
+	tk := &homeTrackingKernel{fakeKernel: newFakeKernel()}
+	srv := NewServer(tk, "v1.19.36", "0.1.3", base, -1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.ListenUnixWithOwner(ctx, sock, -1)
+	}()
+	waitForSocket(t, sock)
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	cli := NewClient(sock, "v1.19.36")
+	cli.SetDataDir(userDir)
+	if err := cli.Start([]byte("mode: rule\n")); err != nil {
+		t.Fatalf("Start with valid dynamic DataDir failed: %v", err)
+	}
+	tk.mu.Lock()
+	gotHome := tk.homeDir
+	tk.mu.Unlock()
+	if gotHome != userDir {
+		t.Fatalf("expected kernel homeDir=%q, got %q", userDir, gotHome)
+	}
+
+	// Relative path must be rejected.
+	cli.SetDataDir("relative/path")
+	if err := cli.Validate([]byte("mode: rule\n")); err == nil {
+		t.Fatalf("expected error for relative dataDir")
+	}
+
+	// Symlink path must be rejected.
+	cli.SetDataDir(linkDir)
+	if err := cli.Reload([]byte("mode: rule\n")); err == nil {
+		t.Fatalf("expected error for symlink dataDir")
+	}
+
+	// Non-existent path must be rejected.
+	cli.SetDataDir(filepath.Join(base, "does-not-exist"))
+	if err := cli.Start([]byte("mode: rule\n")); err == nil {
+		t.Fatalf("expected error for missing dataDir")
+	}
+}
+
+

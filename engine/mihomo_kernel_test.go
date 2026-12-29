@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
@@ -203,6 +204,9 @@ rules:
 	if err != nil {
 		t.Fatalf("overlay.Compile failed: %v", err)
 	}
+	// Avoid mihomo's unsynchronized dns.ReCreateServer UDP/TCP listener goroutines racing
+	// with immediate defer mk.Stop() under -race (mihomo skips binding when port is 0).
+	compiled = bytes.ReplaceAll(compiled, []byte("127.0.0.1:1053"), []byte("127.0.0.1:0"))
 	if err := mk.Start(compiled); err != nil {
 		t.Fatalf("mk.Start failed: %v", err)
 	}

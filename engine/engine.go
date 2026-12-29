@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	CoreVersion      = "0.1.2"
+	CoreVersion      = "0.1.3"
 	globalProxyGroup = "GLOBAL"
 )
 
@@ -231,6 +231,11 @@ func NewController(opts Options) (*Controller, error) {
 	}
 	if opts.Kernel == nil {
 		opts.Kernel = NewStubKernel()
+	}
+	if opts.DataDir != "" {
+		if setter, ok := opts.Kernel.(interface{ SetDataDir(string) }); ok {
+			setter.SetDataDir(opts.DataDir)
+		}
 	}
 	if opts.SysProxy == nil {
 		opts.SysProxy = sysproxy.NoopManager{}

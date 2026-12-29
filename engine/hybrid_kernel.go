@@ -64,6 +64,13 @@ func (h *HybridKernel) SetTargetTUN(useTUN bool) {
 	h.mu.Unlock()
 }
 
+// SetDataDir configures the user data directory propagated to the remote kernel helper.
+func (h *HybridKernel) SetDataDir(dir string) {
+	if h.remote != nil {
+		h.remote.SetDataDir(dir)
+	}
+}
+
 func (h *HybridKernel) invalidateCacheLocked() {
 	h.cachedHelper = nil
 	h.cachedAt = time.Time{}
