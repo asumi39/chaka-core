@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -19,11 +20,14 @@ const (
 )
 
 type persistedUpdateConfig struct {
-	AutoCheck        *bool          `json:"autoCheck,omitempty"`
-	MigratedFeedURL  string         `json:"migratedFeedUrl,omitempty"`
-	MigratedFrom     string         `json:"migratedFrom,omitempty"`
-	FallbackFeedURLs []string       `json:"fallbackFeedUrls,omitempty"`
-	LastResult       *v1.UpdateInfo `json:"lastResult,omitempty"`
+	AutoCheck          *bool          `json:"autoCheck,omitempty"`
+	MigratedFeedURL    string         `json:"migratedFeedUrl,omitempty"`
+	MigratedFrom       string         `json:"migratedFrom,omitempty"`
+	FallbackFeedURLs   []string       `json:"fallbackFeedUrls,omitempty"`
+	LastClientVersion  string         `json:"lastClientVersion,omitempty"`
+	LastClientPlatform string         `json:"lastClientPlatform,omitempty"`
+	LastResultPlatform string         `json:"lastResultPlatform,omitempty"`
+	LastResult         *v1.UpdateInfo `json:"lastResult,omitempty"`
 }
 
 func (c *Controller) updateConfigPath() string {
@@ -66,6 +70,7 @@ func (c *Controller) resetBackendUpdateStateLocked() {
 	c.updateCfg.MigratedFrom = ""
 	c.updateCfg.FallbackFeedURLs = nil
 	c.updateCfg.LastResult = nil
+	c.updateCfg.LastResultPlatform = ""
 	c.saveUpdateConfigLocked()
 }
 
@@ -152,12 +157,32 @@ func (c *Controller) startUpdateLoop(ctx context.Context) {
 
 // CheckUpdate checks the update metadata supplied exclusively by the signed-in backend runtime JSON.
 func (c *Controller) CheckUpdate(ctx context.Context, p v1.CheckUpdateParams) (v1.UpdateInfo, error) {
+	c.mu.Lock()
 	currentVer := strings.TrimSpace(p.CurrentVersion)
-	if currentVer == "" {
+	clientMetaUpdated := false
+	if currentVer != "" {
+		if c.updateCfg.LastClientVersion != currentVer {
+			c.updateCfg.LastClientVersion = currentVer
+			clientMetaUpdated = true
+		}
+	} else if c.updateCfg.LastClientVersion != "" {
+		currentVer = c.updateCfg.LastClientVersion
+	} else {
 		currentVer = CoreVersion
 	}
 
-	c.mu.Lock()
+	platform := strings.TrimSpace(p.Platform)
+	if platform != "" {
+		if c.updateCfg.LastClientPlatform != platform {
+			c.updateCfg.LastClientPlatform = platform
+			clientMetaUpdated = true
+		}
+	} else if c.updateCfg.LastClientPlatform != "" {
+		platform = c.updateCfg.LastClientPlatform
+	} else {
+		platform = runtime.GOOS + "-" + runtime.GOARCH
+	}
+
 	feedURL, fallbacks, source := c.resolveUpdateSourceLocked()
 	autoCheck := c.autoCheckEnabledLocked()
 	inline := c.account.ClientUpdate
@@ -169,11 +194,15 @@ func (c *Controller) CheckUpdate(ctx context.Context, p v1.CheckUpdateParams) (v
 	}
 	if !p.Force && cached != nil &&
 		cached.CurrentVersion == currentVer &&
+		c.updateCfg.LastResultPlatform == platform &&
 		strings.EqualFold(cached.FeedURL, feedURL) &&
 		cached.Source == source &&
 		cached.Status != v1.UpdateError &&
 		cached.CheckedAtUnix > 0 &&
 		time.Now().Unix()-cached.CheckedAtUnix < int64(updateCacheTTL.Seconds()) {
+		if clientMetaUpdated {
+			c.saveUpdateConfigLocked()
+		}
 		out := *cached
 		out.AutoCheck = autoCheck
 		c.mu.Unlock()
@@ -183,7 +212,7 @@ func (c *Controller) CheckUpdate(ctx context.Context, p v1.CheckUpdateParams) (v
 
 	res := c.updateClient.Check(ctx, updater.CheckRequest{
 		CurrentVersion:      currentVer,
-		Platform:            p.Platform,
+		Platform:            platform,
 		FeedURL:             feedURL,
 		FallbackFeedURLs:    fallbacks,
 		Source:              source,
@@ -205,6 +234,7 @@ func (c *Controller) CheckUpdate(ctx context.Context, p v1.CheckUpdateParams) (v
 	}
 	infoCopy := res.Info
 	c.updateCfg.LastResult = &infoCopy
+	c.updateCfg.LastResultPlatform = platform
 	c.saveUpdateConfigLocked()
 	snap := c.snapshotLocked()
 	c.mu.Unlock()

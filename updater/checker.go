@@ -262,7 +262,11 @@ func decodeManifest(raw []byte, platform string, allowLoopbackHTTP bool) (parsed
 		if valid, err := ValidateHTTPSURL(p.HTMLURL, allowLoopbackHTTP); err == nil {
 			pm.notesURL = valid
 		}
-		pm.downloadURL, pm.assetName, pm.shaSumsURL = pickGitHubAsset(p.Assets, platform, allowLoopbackHTTP)
+		var incompatibleOS bool
+		pm.downloadURL, pm.assetName, pm.shaSumsURL, incompatibleOS = pickGitHubAsset(p.Assets, platform, allowLoopbackHTTP)
+		if incompatibleOS {
+			return parsedManifest{}, fmt.Errorf("release assets target a different platform than %s", platform)
+		}
 		if pm.downloadURL == "" {
 			pm.downloadURL = pm.notesURL
 		}
@@ -328,10 +332,72 @@ func decodeManifest(raw []byte, platform string, allowLoopbackHTTP bool) (parsed
 	return pm, nil
 }
 
+func splitAssetTokens(name string) []string {
+	return strings.FieldsFunc(strings.ToLower(name), func(r rune) bool {
+		return r == '-' || r == '_' || r == '.' || r == '/' || r == ' '
+	})
+}
+
+func detectAssetOS(name string) string {
+	lower := strings.ToLower(name)
+	switch {
+	case strings.HasSuffix(lower, ".dmg") || strings.HasSuffix(lower, ".pkg"):
+		return "darwin"
+	case strings.HasSuffix(lower, ".exe") || strings.HasSuffix(lower, ".msi"):
+		return "windows"
+	case strings.HasSuffix(lower, ".apk") || strings.HasSuffix(lower, ".aab"):
+		return "android"
+	case strings.HasSuffix(lower, ".ipa"):
+		return "ios"
+	case strings.HasSuffix(lower, ".appimage") || strings.HasSuffix(lower, ".deb") || strings.HasSuffix(lower, ".rpm"):
+		return "linux"
+	}
+	for _, tok := range splitAssetTokens(lower) {
+		switch tok {
+		case "macos", "darwin", "osx":
+			return "darwin"
+		case "windows", "win64", "win32", "win":
+			return "windows"
+		case "android":
+			return "android"
+		case "ios", "iphoneos":
+			return "ios"
+		case "linux":
+			return "linux"
+		}
+	}
+	return ""
+}
+
+func assetConflictsArch(name, arch string) bool {
+	lower := strings.ToLower(name)
+	tokens := splitAssetTokens(lower)
+	hasArm64 := false
+	hasAmd64 := strings.Contains(lower, "x86_64")
+	for _, tok := range tokens {
+		switch tok {
+		case "universal":
+			return false
+		case "arm64", "aarch64":
+			hasArm64 = true
+		case "amd64", "x64", "x86":
+			hasAmd64 = true
+		}
+	}
+	switch strings.ToLower(arch) {
+	case "arm64":
+		return hasAmd64 && !hasArm64
+	case "amd64", "x86_64":
+		return hasArm64 && !hasAmd64
+	default:
+		return false
+	}
+}
+
 func pickGitHubAsset(assets []struct {
 	Name               string `json:"name"`
 	BrowserDownloadURL string `json:"browser_download_url"`
-}, platform string, allowLoopbackHTTP bool) (downloadURL, assetName, shaSumsURL string) {
+}, platform string, allowLoopbackHTTP bool) (downloadURL, assetName, shaSumsURL string, incompatibleOS bool) {
 	osName, arch := platform, ""
 	if parts := strings.SplitN(platform, "-", 2); len(parts) == 2 {
 		osName, arch = parts[0], parts[1]
@@ -354,6 +420,8 @@ func pickGitHubAsset(assets []struct {
 	}
 
 	bestScore := -1
+	otherOSCount := 0
+	compatibleOrNeutralCount := 0
 	for _, a := range assets {
 		origName := strings.TrimSpace(a.Name)
 		name := strings.ToLower(origName)
@@ -369,6 +437,14 @@ func pickGitHubAsset(assets []struct {
 			continue
 		}
 		if strings.HasSuffix(name, ".sha256") {
+			continue
+		}
+		if assetOS := detectAssetOS(name); assetOS != "" && osName != "" && assetOS != osName {
+			otherOSCount++
+			continue
+		}
+		compatibleOrNeutralCount++
+		if osName != "android" && arch != "" && assetConflictsArch(name, arch) {
 			continue
 		}
 		score := 0
@@ -420,7 +496,8 @@ func pickGitHubAsset(assets []struct {
 			assetName = origName
 		}
 	}
-	return downloadURL, assetName, shaSumsURL
+	incompatibleOS = downloadURL == "" && otherOSCount > 0 && compatibleOrNeutralCount == 0
+	return downloadURL, assetName, shaSumsURL, incompatibleOS
 }
 
 func (c *Client) fetchSHA256FromSums(ctx context.Context, sumsURL, assetName, userAgent, proxyURL string) string {

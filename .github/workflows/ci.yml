@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  CHAKA_VERSION: "0.1.1"
+  CHAKA_VERSION: "0.1.2"
 
 jobs:
   build:

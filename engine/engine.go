@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	CoreVersion      = "0.1.1"
+	CoreVersion      = "0.1.2"
 	globalProxyGroup = "GLOBAL"
 )
 

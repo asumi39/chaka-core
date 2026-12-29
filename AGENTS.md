@@ -8,7 +8,7 @@
 
 | Repository | Visibility | Stack | Status |
 | --- | --- | --- | --- |
-| `asumi39/chaka-core` | Public (MIT) | Go 1.24 · `mihomo v1.19.36` · `sing-tun@v0.4.30` | **Production · `v0.1.1`** |
+| `asumi39/chaka-core` | Public (MIT) | Go 1.24 · `mihomo v1.19.36` · `sing-tun@v0.4.30` | **Production · `v0.1.2`** |
 | `asumi39/chaka-macos` | Public (MIT) | SwiftPM · SwiftUI · AppKit · WKWebView | **Production · `v0.1.1`** |
 | `asumi39/chaka-windows` | Public (MIT) | .NET 8 · WinUI 3 (`ARM64` + `x64`) · WebView2 · Inno Setup 6 | **Preview · `v0.1.1`** |
 | `asumi39/chaka-linux` | Public (MIT) | Rust · GTK4 / Libadwaita · systemd | Scaffold |
@@ -87,7 +87,7 @@ GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build -tags with_gvisor -trimpath -ld
 
 ## Current Status & Next Steps
 
-- **HEAD status**: `v0.1.1` patch release — WinINet `INTERNET_OPTION_PER_CONNECTION_OPTION` cleanup, macOS disconnected-interface & bypass cleanup, disconnect ordering (proxy disabled before `kernel.Stop()`), `HelperVersion = "1.2"` owner-PID & `--parent-pid` watchdogs, startup residual cleanup, and TUN `fake-ip-filter` + default `sniffer`.
+- **HEAD status**: `v0.1.2` patch release — cross-OS GitHub release asset rejection and non-Android arch conflict guards in `updater/checker.go`, plus preserving client version/platform across background update checks and cache lookups in `engine/update.go` (on top of `v0.1.1` WinINet/macOS cleanup and `HelperVersion = "1.2"` watchdogs).
 - **Next steps**:
   - Address any real-device feedback from Windows ARM64 testing (`ChakaKernelHelper` SCM service, WinINet proxy cleanup, `DnsFlushResolverCache`).
   - Keep `mobile/` API surface ready for `chaka-android` (`ChakaCore.aar`) and `chaka-ios` (`ChakaCore.xcframework`).
