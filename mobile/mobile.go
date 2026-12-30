@@ -49,7 +49,11 @@ func ConfigureMobileMemory(limitMB int64) {
 		limitMB = DefaultIOSMemoryLimitMB
 	}
 	debug.SetMemoryLimit(limitMB * 1024 * 1024)
-	debug.SetGCPercent(25)
+	// GOGC=25 with a 36 MiB soft limit made GC run almost continuously once
+	// the live heap (mihomo + gVisor + rule sets) passed ~29 MiB: constant
+	// collector CPU is heat. 50 keeps the same ceiling with half the cycles;
+	// the memory limit still binds first under real pressure.
+	debug.SetGCPercent(50)
 	if runtime.GOOS == "ios" && runtime.GOMAXPROCS(0) > 2 {
 		runtime.GOMAXPROCS(2)
 	}
@@ -230,6 +234,29 @@ func Call(requestJSON string) string {
 	}
 	resp := s.Dispatch(context.Background(), []byte(requestJSON))
 	raw, _ := json.Marshal(resp)
+	return string(raw)
+}
+
+// RuntimeStatsJSON returns Go runtime counters as JSON for host-side
+// diagnostics sampling (heap, GC count/pause, goroutines). The iOS tunnel
+// extension samples this next to phys_footprint so a jetsam/heat report can
+// distinguish GC thrashing (numGC climbing fast) from a plain memory peak.
+func RuntimeStatsJSON() string {
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	raw, err := json.Marshal(map[string]int64{
+		"heapAllocBytes": int64(ms.HeapAlloc),
+		"heapSysBytes":   int64(ms.HeapSys),
+		"heapIdleBytes":  int64(ms.HeapIdle),
+		"stackInUse":     int64(ms.StackInuse),
+		"numGC":          int64(ms.NumGC),
+		"pauseTotalNs":   int64(ms.PauseTotalNs),
+		"goroutines":     int64(runtime.NumGoroutine()),
+		"gomaxprocs":     int64(runtime.GOMAXPROCS(0)),
+	})
+	if err != nil {
+		return "{}"
+	}
 	return string(raw)
 }
 

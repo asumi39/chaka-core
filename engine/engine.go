@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	CoreVersion      = "0.1.5"
+	CoreVersion      = "0.1.6"
 	globalProxyGroup = "GLOBAL"
 )
 
@@ -494,6 +494,13 @@ func (c *Controller) StartBackground(ctx context.Context) {
 	}
 
 	// Auto-refresh bound subscription metadata, live runtime JSON, and config (ETag/304).
+	// Skipped entirely in mobile mode: a refresh inside the iOS packet-tunnel
+	// extension downloads + parses the full subscription and Reload()s mihomo
+	// (ApplyConfig over every rule/provider) under the 50 MiB Jetsam ceiling.
+	// The host app refreshes while it is open; the extension only serves traffic.
+	if c.mobileMode {
+		return
+	}
 	go func() {
 		refreshOnce := func(forceCheck bool) {
 			c.mu.Lock()

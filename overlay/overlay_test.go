@@ -729,3 +729,114 @@ rules:
 		t.Fatalf("unexpected sub-rules:\ngot:  %v\nwant: %v", doc.SubRules["extra"], wantSub)
 	}
 }
+
+func TestCompileMobileSanitizesBackgroundWork(t *testing.T) {
+	base := `
+mode: rule
+log-level: info
+tcp-concurrent: true
+geo-auto-update: true
+profile:
+  store-selected: true
+  store-fake-ip: true
+sniffer:
+  enable: true
+  parse-pure-ip: true
+  force-dns-mapping: true
+proxies:
+  - name: node-a
+    type: ss
+    server: a.example.com
+    port: 443
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies: [node-a, DIRECT]
+  - name: AUTO
+    type: url-test
+    proxies: [node-a]
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    lazy: false
+proxy-providers:
+  prov:
+    type: http
+    url: https://example.com/sub.yaml
+    interval: 3600
+    health-check:
+      enable: true
+      interval: 300
+      lazy: false
+rule-providers:
+  service-domain:
+    type: http
+    behavior: domain
+    url: https://example.com/rules.mrs
+    interval: 3600
+rules:
+  - RULE-SET,service-domain,DIRECT
+  - MATCH,PROXY
+`
+	out, err := Compile([]byte(base), Options{Mode: "rule", EnableTUN: true, TunFD: 15})
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	var doc struct {
+		LogLevel       string `yaml:"log-level"`
+		TCPConcurrent  *bool  `yaml:"tcp-concurrent"`
+		GeoAutoUpdate  *bool  `yaml:"geo-auto-update"`
+		GeodataLoader  string `yaml:"geodata-loader"`
+		Profile        struct {
+			StoreSelected *bool `yaml:"store-selected"`
+			StoreFakeIP   *bool `yaml:"store-fake-ip"`
+		} `yaml:"profile"`
+		Sniffer struct {
+			ParsePureIP     *bool `yaml:"parse-pure-ip"`
+			ForceDNSMapping *bool `yaml:"force-dns-mapping"`
+		} `yaml:"sniffer"`
+		Groups []struct {
+			Name     string `yaml:"name"`
+			Interval int    `yaml:"interval"`
+			Lazy     *bool  `yaml:"lazy"`
+		} `yaml:"proxy-groups"`
+		ProxyProviders map[string]struct {
+			Interval    int `yaml:"interval"`
+			HealthCheck struct {
+				Interval int   `yaml:"interval"`
+				Lazy     *bool `yaml:"lazy"`
+			} `yaml:"health-check"`
+		} `yaml:"proxy-providers"`
+		RuleProviders map[string]struct {
+			Interval int `yaml:"interval"`
+		} `yaml:"rule-providers"`
+	}
+	if err := yaml.Unmarshal(out, &doc); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if doc.LogLevel != "error" || doc.TCPConcurrent == nil || *doc.TCPConcurrent {
+		t.Fatalf("log/tcp not sanitized: %q %v", doc.LogLevel, doc.TCPConcurrent)
+	}
+	if doc.GeoAutoUpdate == nil || *doc.GeoAutoUpdate || doc.GeodataLoader != "memconservative" {
+		t.Fatalf("geo not sanitized: %v %q", doc.GeoAutoUpdate, doc.GeodataLoader)
+	}
+	if doc.Profile.StoreSelected == nil || *doc.Profile.StoreSelected ||
+		doc.Profile.StoreFakeIP == nil || *doc.Profile.StoreFakeIP {
+		t.Fatalf("profile persistence not disabled")
+	}
+	if doc.Sniffer.ParsePureIP == nil || *doc.Sniffer.ParsePureIP ||
+		doc.Sniffer.ForceDNSMapping == nil || *doc.Sniffer.ForceDNSMapping {
+		t.Fatalf("sniffer not tamed")
+	}
+	for _, g := range doc.Groups {
+		if g.Name == "AUTO" && (g.Interval < 900 || g.Lazy == nil || !*g.Lazy) {
+			t.Fatalf("url-test group not lazy/900: %+v", g)
+		}
+	}
+	pp := doc.ProxyProviders["prov"]
+	if pp.Interval < 86400 || pp.HealthCheck.Interval < 900 || pp.HealthCheck.Lazy == nil || !*pp.HealthCheck.Lazy {
+		t.Fatalf("proxy provider not sanitized: %+v", pp)
+	}
+	if doc.RuleProviders["service-domain"].Interval < 86400 {
+		t.Fatalf("rule provider interval not raised: %+v", doc.RuleProviders)
+	}
+}

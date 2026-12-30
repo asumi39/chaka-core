@@ -5,6 +5,7 @@ package overlay
 import (
 	"fmt"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -95,9 +96,10 @@ func Compile(baseYAML []byte, opts Options) ([]byte, error) {
 		)
 	}
 	if mobileFD {
-		// Suppress per-connection info logging into OS logd; mlog.Subscribe still receives
+		// Suppress per-connection logging into OS logd; mlog.Subscribe still receives
 		// all events for startup verification.
-		setMapScalar(root, "log-level", "warning")
+		setMapScalar(root, "log-level", "error")
+		sanitizeMobileConfig(root)
 	}
 	if disableProcessMatch {
 		setMapScalar(root, "find-process-mode", "off")
@@ -185,7 +187,13 @@ func Compile(baseYAML []byte, opts Options) ([]byte, error) {
 			fakeIPSeq := ensureMapSequence(dnsNode, "fake-ip-filter")
 			ensureSeqStrings(fakeIPSeq, defaultTunFakeIPFilter...)
 		}
-		ensureDefaultSniffer(root)
+		if !mobileFD {
+			// Sniffer parses the first packet of every TLS/QUIC/HTTP flow.
+			// On mobile the dns-hijack + fake-ip path already knows the
+			// domain, so do not inject a sniffer the base config did not ask
+			// for; sanitizeMobileConfig tames an inherited one.
+			ensureDefaultSniffer(root)
+		}
 	}
 
 	// 3. Proxies: remove any stale chaka-ts-* entry, inject active embedded node if any
@@ -545,6 +553,97 @@ func removeProxyByPrefix(seq *yaml.Node, prefix string) {
 		kept = append(kept, item)
 	}
 	seq.Content = kept
+}
+
+// sanitizeMobileConfig tames subscription-inherited background work that is
+// harmless on desktop but fatal inside a 50 MiB iOS packet-tunnel extension:
+// eager url-test health checks over every node, hourly provider/rule-set
+// re-downloads + re-parses, geo auto-update, bbolt profile persistence, and
+// pure-IP sniffing. Routing semantics (rules, groups, selected node) are
+// untouched; only cadence and persistence change.
+func sanitizeMobileConfig(root *yaml.Node) {
+	// No concurrent dial racing (doubles sockets/CPU per connection).
+	setMapScalarTag(root, "tcp-concurrent", "!!bool", "false")
+	// Never auto-download geo databases inside the extension; use the
+	// memory-conservative loader for whatever is already on disk.
+	setMapScalarTag(root, "geo-auto-update", "!!bool", "false")
+	setMapScalar(root, "geodata-loader", "memconservative")
+
+	// bbolt cache.db writes + fake-ip persistence cost IO and RAM; the host
+	// app owns selected-node persistence.
+	profile := ensureMapMapping(root, "profile")
+	setMapScalarTag(profile, "store-selected", "!!bool", "false")
+	setMapScalarTag(profile, "store-fake-ip", "!!bool", "false")
+
+	// Health-check groups: lazy (only when the group is actually used) and
+	// at most every 15 minutes. Subscription defaults are commonly
+	// interval: 300, lazy: false across many groups, i.e. a permanent
+	// all-node probe storm starting the moment the tunnel connects.
+	if groups, _ := findMapValue(root, "proxy-groups"); groups != nil && groups.Kind == yaml.SequenceNode {
+		for _, item := range groups.Content {
+			if item.Kind != yaml.MappingNode {
+				continue
+			}
+			typ, _ := findMapValue(item, "type")
+			if typ == nil {
+				continue
+			}
+			switch strings.ToLower(strings.TrimSpace(typ.Value)) {
+			case "url-test", "fallback", "load-balance":
+				setMapScalarTag(item, "lazy", "!!bool", "true")
+				ensureMinInterval(item, "interval", 900)
+			}
+			if hc, _ := findMapValue(item, "health-check"); hc != nil && hc.Kind == yaml.MappingNode {
+				setMapScalarTag(hc, "lazy", "!!bool", "true")
+				ensureMinInterval(hc, "interval", 900)
+			}
+		}
+	}
+
+	// Proxy providers: re-fetch at most daily; health checks lazy/15m.
+	if providers, _ := findMapValue(root, "proxy-providers"); providers != nil && providers.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(providers.Content); i += 2 {
+			p := providers.Content[i+1]
+			if p.Kind != yaml.MappingNode {
+				continue
+			}
+			ensureMinInterval(p, "interval", 86400)
+			if hc, _ := findMapValue(p, "health-check"); hc != nil && hc.Kind == yaml.MappingNode {
+				setMapScalarTag(hc, "lazy", "!!bool", "true")
+				ensureMinInterval(hc, "interval", 900)
+			}
+		}
+	}
+
+	// Rule providers: re-download + re-parse at most daily inside the
+	// extension (host-side prefetch keeps files fresh).
+	if providers, _ := findMapValue(root, "rule-providers"); providers != nil && providers.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(providers.Content); i += 2 {
+			p := providers.Content[i+1]
+			if p.Kind != yaml.MappingNode {
+				continue
+			}
+			ensureMinInterval(p, "interval", 86400)
+		}
+	}
+
+	// Inherited sniffer: keep domain sniffing, drop pure-IP parsing (the
+	// expensive path) since fake-ip mapping already covers hijacked DNS.
+	if sniffer, _ := findMapValue(root, "sniffer"); sniffer != nil && sniffer.Kind == yaml.MappingNode {
+		setMapScalarTag(sniffer, "parse-pure-ip", "!!bool", "false")
+		setMapScalarTag(sniffer, "force-dns-mapping", "!!bool", "false")
+	}
+}
+
+// ensureMinInterval raises an integer seconds field to at least min,
+// inserting it when absent or unparseable.
+func ensureMinInterval(m *yaml.Node, key string, min int) {
+	if existing, _ := findMapValue(m, key); existing != nil {
+		if v, err := strconv.Atoi(strings.TrimSpace(existing.Value)); err == nil && v >= min {
+			return
+		}
+	}
+	setMapScalarTag(m, key, "!!int", strconv.Itoa(min))
 }
 
 func pruneUnusedRuleProviders(root *yaml.Node) {
