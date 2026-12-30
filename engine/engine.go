@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	CoreVersion      = "0.1.3"
+	CoreVersion      = "0.1.4"
 	globalProxyGroup = "GLOBAL"
 )
 
@@ -335,7 +335,7 @@ func (c *Controller) loadPersisted() {
 	loadedYAML := false
 	if raw, err := os.ReadFile(c.baseYAMLPath()); err == nil && len(raw) > 0 {
 		if compiled, err := overlay.Compile(raw, overlay.Options{Mode: string(c.mode), MixedPort: c.mixedPort}); err == nil {
-			if groups, gerr := sub.GroupNodes(raw); gerr == nil && len(groups) > 0 && c.kernel.Validate(compiled) == nil {
+			if groups, gerr := sub.GroupNodes(raw); gerr == nil && len(groups) > 0 && (c.mobileMode || c.kernel.Validate(compiled) == nil) {
 				c.baseYAML = raw
 				loadedYAML = true
 			}
@@ -1013,11 +1013,13 @@ func (c *Controller) Connect() (v1.StateSnapshot, error) {
 		c.mu.Unlock()
 		return snap, err
 	}
-	if err := c.kernel.Validate(cfg); err != nil {
-		c.lastError = err.Error()
-		snap := c.snapshotLocked()
-		c.mu.Unlock()
-		return snap, err
+	if !c.mobileMode {
+		if err := c.kernel.Validate(cfg); err != nil {
+			c.lastError = err.Error()
+			snap := c.snapshotLocked()
+			c.mu.Unlock()
+			return snap, err
+		}
 	}
 	if err := c.kernel.Start(cfg); err != nil {
 		c.lastError = err.Error()

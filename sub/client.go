@@ -27,7 +27,7 @@ import (
 
 const (
 	DefaultAliasFile = "chaka.yaml"
-	ClientVersion    = "0.1.3"
+	ClientVersion    = "0.1.4"
 	MihomoUAVersion  = "1.19.36"
 )
 

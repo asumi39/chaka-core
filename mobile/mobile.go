@@ -8,6 +8,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/asumi39/chaka-core/engine"
 	"github.com/asumi39/chaka-core/ipc"
@@ -167,6 +168,26 @@ func ReconcileNetwork() {
 	if c != nil {
 		_, _ = c.ReconcileNetwork(context.Background())
 	}
+}
+
+// PrefetchAssets pre-downloads missing referenced rule-provider files into dataDir
+// on the host process so a subsequent mobile VPN tunnel start avoids cold-start
+// network blocking and peak parse memory inside restricted extension limits.
+func PrefetchAssets(timeoutSecs int64) error {
+	mu.Lock()
+	c := ctrl
+	mu.Unlock()
+	if c == nil {
+		return ErrNotInitialized()
+	}
+	if timeoutSecs <= 0 {
+		timeoutSecs = 8
+	} else if timeoutSecs > 30 {
+		timeoutSecs = 30
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutSecs)*time.Second)
+	defer cancel()
+	return c.PrefetchRuleProviders(ctx)
 }
 
 // Shutdown cancels background loops, disconnects cleanly, and resets the

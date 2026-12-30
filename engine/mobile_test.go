@@ -1,9 +1,13 @@
 package engine
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	v1 "github.com/asumi39/chaka-core/protocol/v1"
@@ -99,5 +103,101 @@ rules:
 	}
 	if _, err := c.Connect(); err == nil {
 		t.Fatalf("expected Disconnect() to clear tunFD so re-Connect requires fresh FD")
+	}
+}
+
+func TestPrefetchRuleProvidersDownloadsReferencedOnly(t *testing.T) {
+	var usedHits, unusedHits, cachedHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/used.txt":
+			usedHits.Add(1)
+			_, _ = w.Write([]byte("payload:\n  - '+.example.com'\n"))
+		case "/unused.txt":
+			unusedHits.Add(1)
+			_, _ = w.Write([]byte("payload:\n  - '+.unused.example'\n"))
+		case "/cached.txt":
+			cachedHits.Add(1)
+			_, _ = w.Write([]byte("payload:\n  - '+.new.example'\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	cachedPath := filepath.Join(dir, "ruleset", "cached.yaml")
+	if err := os.MkdirAll(filepath.Dir(cachedPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cachedPath, []byte("payload:\n  - '+.existing.example'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	baseYAML := `
+mixed-port: 7893
+mode: rule
+proxies:
+  - name: "Node1"
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - Node1
+      - DIRECT
+rule-providers:
+  used:
+    type: http
+    behavior: domain
+    url: "` + srv.URL + `/used.txt"
+    path: ./ruleset/used.yaml
+  cached:
+    type: http
+    behavior: domain
+    url: "` + srv.URL + `/cached.txt"
+    path: ./ruleset/cached.yaml
+  unused:
+    type: http
+    behavior: domain
+    url: "` + srv.URL + `/unused.txt"
+    path: ./ruleset/unused.yaml
+rules:
+  - RULE-SET,used,PROXY
+  - RULE-SET,cached,DIRECT
+  - MATCH,PROXY
+`
+	if err := os.WriteFile(filepath.Join(dir, "base.yaml"), []byte(baseYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	c, err := NewController(Options{
+		DataDir:    dir,
+		Kernel:     NewStubKernel(),
+		MobileMode: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := c.PrefetchRuleProviders(context.Background()); err != nil {
+		t.Fatalf("PrefetchRuleProviders failed: %v", err)
+	}
+	if usedHits.Load() != 1 {
+		t.Fatalf("expected used provider downloaded once, got %d", usedHits.Load())
+	}
+	if unusedHits.Load() != 0 {
+		t.Fatalf("expected unused provider skipped, got %d hits", unusedHits.Load())
+	}
+	if cachedHits.Load() != 0 {
+		t.Fatalf("expected already-cached provider skipped, got %d hits", cachedHits.Load())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "ruleset", "used.yaml")); err != nil {
+		t.Fatalf("expected ruleset/used.yaml written: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "ruleset", "unused.yaml")); !os.IsNotExist(err) {
+		t.Fatalf("expected ruleset/unused.yaml not created, err=%v", err)
 	}
 }

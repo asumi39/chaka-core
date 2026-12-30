@@ -343,6 +343,9 @@ func TestCompileMobileTunFDInvariant(t *testing.T) {
 	if m["file-descriptor"] != 42 || m["stack"] != "gvisor" || m["mtu"] != 9000 || m["auto-route"] != false || m["auto-detect-interface"] != false {
 		t.Fatalf("unexpected mobile tun config: %#v", m)
 	}
+	if m["recvmsgx"] != false || m["sendmsgx"] != false || m["processors-per-channel"] != 1 {
+		t.Fatalf("expected sandbox-safe low-memory mobile tun flags, got %#v", m)
+	}
 	if _, hasExclude := m["route-exclude-address"]; hasExclude {
 		t.Fatalf("expected route-exclude-address removed in mobile FD mode, got %#v", m)
 	}
@@ -374,6 +377,139 @@ func TestCompileMobileTunFDInvariant(t *testing.T) {
 	}
 	if iosMap["mtu"] != 4064 {
 		t.Fatalf("expected explicit mtu 4064, got %#v", iosMap["mtu"])
+	}
+}
+
+func TestCompileMobilePrunesUnusedRuleProviders(t *testing.T) {
+	base := `
+mode: rule
+dns:
+  enable: true
+  nameserver-policy:
+    "rule-set:dns-only,dns-second":
+      - "https://223.5.5.5/dns-query"
+  fake-ip-filter:
+    - "rule-set:filter-only"
+sniffer:
+  enable: true
+  skip-domain:
+    - "rule-set:sniff-only"
+tun:
+  enable: false
+  route-exclude-address-set:
+    - "tun-only"
+proxies:
+  - name: "Node1"
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - Node1
+      - DIRECT
+rule-providers:
+  used-direct:
+    type: http
+    behavior: domain
+    url: "https://example.com/used-direct.txt"
+    path: ./ruleset/used-direct.yaml
+  used-compound:
+    type: http
+    behavior: domain
+    url: "https://example.com/used-compound.txt"
+    path: ./ruleset/used-compound.yaml
+  used-subrule:
+    type: http
+    behavior: domain
+    url: "https://example.com/used-subrule.txt"
+    path: ./ruleset/used-subrule.yaml
+  dns-only:
+    type: http
+    behavior: domain
+    url: "https://example.com/dns-only.txt"
+    path: ./ruleset/dns-only.yaml
+  dns-second:
+    type: http
+    behavior: domain
+    url: "https://example.com/dns-second.txt"
+    path: ./ruleset/dns-second.yaml
+  filter-only:
+    type: http
+    behavior: domain
+    url: "https://example.com/filter-only.txt"
+    path: ./ruleset/filter-only.yaml
+  sniff-only:
+    type: http
+    behavior: domain
+    url: "https://example.com/sniff-only.txt"
+    path: ./ruleset/sniff-only.yaml
+  tun-only:
+    type: http
+    behavior: ipcidr
+    url: "https://example.com/tun-only.txt"
+    path: ./ruleset/tun-only.yaml
+  unused-reject:
+    type: http
+    behavior: domain
+    url: "https://example.com/unused-reject.txt"
+    path: ./ruleset/unused-reject.yaml
+  unused-gfw:
+    type: http
+    behavior: domain
+    url: "https://example.com/unused-gfw.txt"
+    path: ./ruleset/unused-gfw.yaml
+sub-rules:
+  extra:
+    - RULE-SET,used-subrule,DIRECT
+rules:
+  - RULE-SET,used-direct,DIRECT
+  - AND,((RULE-SET,used-compound),(NETWORK,TCP)),PROXY
+  - SUB-RULE,(NETWORK,UDP),extra
+  - MATCH,PROXY
+`
+	desktopOut, err := Compile([]byte(base), Options{Mode: "rule", EnableTUN: true})
+	if err != nil {
+		t.Fatalf("Compile desktop failed: %v", err)
+	}
+	var desktopDoc struct {
+		RuleProviders map[string]any `yaml:"rule-providers"`
+	}
+	if err := yaml.Unmarshal(desktopOut, &desktopDoc); err != nil {
+		t.Fatalf("unmarshal desktop: %v", err)
+	}
+	if _, ok := desktopDoc.RuleProviders["unused-reject"]; !ok {
+		t.Fatalf("desktop mode must preserve all rule-providers, got %v", desktopDoc.RuleProviders)
+	}
+
+	mobileOut, err := Compile([]byte(base), Options{Mode: "rule", EnableTUN: true, TunFD: 9})
+	if err != nil {
+		t.Fatalf("Compile mobile failed: %v", err)
+	}
+	var mobileDoc struct {
+		RuleProviders map[string]any `yaml:"rule-providers"`
+	}
+	if err := yaml.Unmarshal(mobileOut, &mobileDoc); err != nil {
+		t.Fatalf("unmarshal mobile: %v", err)
+	}
+	for _, want := range []string{
+		"used-direct",
+		"used-compound",
+		"used-subrule",
+		"dns-only",
+		"dns-second",
+		"filter-only",
+		"sniff-only",
+	} {
+		if _, ok := mobileDoc.RuleProviders[want]; !ok {
+			t.Fatalf("expected referenced provider %q retained in mobile mode, got %v", want, mobileDoc.RuleProviders)
+		}
+	}
+	for _, drop := range []string{"unused-reject", "unused-gfw"} {
+		if _, ok := mobileDoc.RuleProviders[drop]; ok {
+			t.Fatalf("expected unreferenced provider %q pruned in mobile mode", drop)
+		}
 	}
 }
 

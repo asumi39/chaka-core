@@ -6,13 +6,18 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"runtime"
+	"runtime/debug"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/asumi39/chaka-core/kernelrpc"
 	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/adapter/outboundgroup"
 	"github.com/metacubex/mihomo/component/resolver"
+	"github.com/metacubex/mihomo/config"
 	"github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/dns"
 	"github.com/metacubex/mihomo/hub"
@@ -20,12 +25,16 @@ import (
 	"github.com/metacubex/mihomo/hub/route"
 	"github.com/metacubex/mihomo/listener"
 	LC "github.com/metacubex/mihomo/listener/config"
+	"github.com/metacubex/mihomo/listener/sing_tun"
+	mlog "github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/tunnel"
 	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
 // MihomoVersion identifies the pinned embedded MetaCubeX/mihomo core.
 const MihomoVersion = "v1.19.36"
+
+var tunCheckSeq atomic.Uint64
 
 // MihomoKernel embeds MetaCubeX/mihomo directly with gVisor TUN and native
 // type: tailscale + ts:// MagicDNS support (requires build tag `with_gvisor`).
@@ -106,7 +115,15 @@ func (m *MihomoKernel) Start(cfgYAML []byte) (err error) {
 	if err != nil {
 		return fmt.Errorf("mihomo: parse config: %w", err)
 	}
-	hub.ApplyConfig(cfg)
+	if err := m.applyConfigChecked(cfg, true); err != nil {
+		releaseListeners()
+		executor.Shutdown()
+		return err
+	}
+	if m.mobileMode {
+		runtime.GC()
+		debug.FreeOSMemory()
+	}
 	m.running = true
 	return nil
 }
@@ -126,7 +143,102 @@ func (m *MihomoKernel) Reload(cfgYAML []byte) (err error) {
 	if err != nil {
 		return fmt.Errorf("mihomo: parse reload config: %w", err)
 	}
+	if err := m.applyConfigChecked(cfg, false); err != nil {
+		return err
+	}
+	if m.mobileMode {
+		runtime.GC()
+		debug.FreeOSMemory()
+	}
+	return nil
+}
+
+// applyConfigChecked runs hub.ApplyConfig and detects silent TUN startup failures
+// caused by mihomo v1.19.36 shadowing `err` inside listener.ReCreateTun.
+func (m *MihomoKernel) applyConfigChecked(cfg *config.Config, isStart bool) error {
+	if isStart {
+		listener.ReCreateTun(LC.Tun{Enable: false}, tunnel.Tunnel)
+	}
+	expectTunStart := false
+	if cfg.General.Tun.Enable {
+		if isStart {
+			expectTunStart = true
+		} else {
+			prev := listener.GetTunConf()
+			prev.Sort()
+			next := cfg.General.Tun
+			next.Sort()
+			expectTunStart = !next.Equal(prev)
+		}
+	}
+	if !expectTunStart {
+		hub.ApplyConfig(cfg)
+		return nil
+	}
+
+	sub := mlog.Subscribe()
+	sentinel := fmt.Sprintf("chaka:tun-check:%d", tunCheckSeq.Add(1))
+	sentinelDone := make(chan struct{})
+	var (
+		wg              sync.WaitGroup
+		logMu           sync.Mutex
+		sawTunListening bool
+		lastTunErr      string
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var once sync.Once
+		for ev := range sub {
+			if ev.Payload == sentinel {
+				once.Do(func() { close(sentinelDone) })
+				continue
+			}
+			if strings.Contains(ev.Payload, "[TUN] Tun adapter listening at:") {
+				logMu.Lock()
+				sawTunListening = true
+				logMu.Unlock()
+			} else if ev.LogLevel == mlog.ERROR && strings.Contains(ev.Payload, "TUN") {
+				logMu.Lock()
+				lastTunErr = ev.Payload
+				logMu.Unlock()
+			}
+		}
+		once.Do(func() { close(sentinelDone) })
+	}()
+
 	hub.ApplyConfig(cfg)
+	mlog.Debugln("%s", sentinel)
+
+	timer := time.NewTimer(200 * time.Millisecond)
+	select {
+	case <-sentinelDone:
+	case <-timer.C:
+	}
+	timer.Stop()
+	mlog.UnSubscribe(sub)
+	wg.Wait()
+
+	logMu.Lock()
+	ok := sawTunListening
+	detail := lastTunErr
+	logMu.Unlock()
+
+	if !ok {
+		listener.ReCreateTun(LC.Tun{Enable: false}, tunnel.Tunnel)
+		if detail == "" {
+			probe, probeErr := sing_tun.New(cfg.General.Tun, tunnel.Tunnel)
+			if probeErr != nil {
+				detail = probeErr.Error()
+			} else if probe != nil {
+				_ = probe.Close()
+				detail = "TUN listener did not start during ApplyConfig"
+			} else {
+				detail = "unknown TUN error"
+			}
+		}
+		return fmt.Errorf("mihomo: TUN listener failed to start: %s", detail)
+	}
 	return nil
 }
 

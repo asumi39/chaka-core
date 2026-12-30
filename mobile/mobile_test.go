@@ -38,9 +38,15 @@ func TestInitCallShutdownReinitLifecycle(t *testing.T) {
 		t.Fatalf("expected not_initialized after Shutdown, got %+v", after)
 	}
 
+	if err := PrefetchAssets(0); err == nil {
+		t.Fatalf("expected PrefetchAssets before Init to fail")
+	}
 	dir2 := t.TempDir()
 	if err := Init(dir2, 0); err != nil {
 		t.Fatalf("re-Init after Shutdown failed: %v", err)
+	}
+	if err := PrefetchAssets(5); err != nil {
+		t.Fatalf("PrefetchAssets on empty initialized dir failed: %v", err)
 	}
 	reinitRaw := Call(string(reqRaw))
 	var reinit v1.Response

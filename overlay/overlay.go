@@ -108,6 +108,9 @@ func Compile(baseYAML []byte, opts Options) ([]byte, error) {
 		setMapScalarTag(tunNode, "auto-route", "!!bool", "false")
 		setMapScalarTag(tunNode, "auto-detect-interface", "!!bool", "false")
 		setMapScalarTag(tunNode, "strict-route", "!!bool", "false")
+		setMapScalarTag(tunNode, "recvmsgx", "!!bool", "false")
+		setMapScalarTag(tunNode, "sendmsgx", "!!bool", "false")
+		setMapScalarTag(tunNode, "processors-per-channel", "!!int", "1")
 		setMapSeqStrings(tunNode, "inet4-address", []string{"172.19.0.1/30"})
 		setMapSeqStrings(tunNode, "inet6-address", []string{"fdfe:dcba:9876::1/126"})
 		setMapSeqStrings(tunNode, "dns-hijack", []string{"any:53", "tcp://any:53"})
@@ -171,6 +174,12 @@ func Compile(baseYAML []byte, opts Options) ([]byte, error) {
 	// 5. Rules: rewrite Tailscale CIDRs + inject ts.net suffix and custom subnets when embedded
 	rulesSeq := ensureMapSequence(root, "rules")
 	rewriteRules(rulesSeq, embeddedActive, tsProxyName, opts.ActiveTailnet)
+
+	// 6. In mobile FD handoff mode, drop rule-providers that are never referenced so
+	// mihomo does not download and parse multi-MB unused lists under strict Jetsam limits.
+	if opts.EnableTUN && opts.TunFD > 0 {
+		pruneUnusedRuleProviders(root)
+	}
 
 	out, err := yaml.Marshal(&doc)
 	if err != nil {
@@ -506,3 +515,119 @@ func removeProxyByPrefix(seq *yaml.Node, prefix string) {
 	}
 	seq.Content = kept
 }
+
+func pruneUnusedRuleProviders(root *yaml.Node) {
+	rpNode, _ := findMapValue(root, "rule-providers")
+	if rpNode == nil || rpNode.Kind != yaml.MappingNode || len(rpNode.Content) == 0 {
+		return
+	}
+	used := make(map[string]struct{})
+
+	// 1. Scan rules and sub-rules for RULE-SET,<name> (including compound rules).
+	if rulesNode, _ := findMapValue(root, "rules"); rulesNode != nil && rulesNode.Kind == yaml.SequenceNode {
+		collectRuleSetRefsFromSeq(rulesNode, used)
+	}
+	if subRulesNode, _ := findMapValue(root, "sub-rules"); subRulesNode != nil && subRulesNode.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(subRulesNode.Content); i += 2 {
+			if seq := subRulesNode.Content[i+1]; seq != nil && seq.Kind == yaml.SequenceNode {
+				collectRuleSetRefsFromSeq(seq, used)
+			}
+		}
+	}
+
+	// 2. Scan tun route-address-set and route-exclude-address-set.
+	if tunNode, _ := findMapValue(root, "tun"); tunNode != nil && tunNode.Kind == yaml.MappingNode {
+		for _, key := range []string{"route-address-set", "route-exclude-address-set"} {
+			if seq, _ := findMapValue(tunNode, key); seq != nil && seq.Kind == yaml.SequenceNode {
+				for _, item := range seq.Content {
+					if item.Kind == yaml.ScalarNode {
+						if name := strings.TrimSpace(item.Value); name != "" {
+							used[name] = struct{}{}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 3. Scan dns nameserver-policy keys and fake-ip-filter items for rule-set:<name>.
+	if dnsNode, _ := findMapValue(root, "dns"); dnsNode != nil && dnsNode.Kind == yaml.MappingNode {
+		if policyNode, _ := findMapValue(dnsNode, "nameserver-policy"); policyNode != nil && policyNode.Kind == yaml.MappingNode {
+			for i := 0; i+1 < len(policyNode.Content); i += 2 {
+				collectPrefixedRuleSetRefs(policyNode.Content[i].Value, used)
+			}
+		}
+		if filterNode, _ := findMapValue(dnsNode, "fake-ip-filter"); filterNode != nil && filterNode.Kind == yaml.SequenceNode {
+			for _, item := range filterNode.Content {
+				if item.Kind == yaml.ScalarNode {
+					collectPrefixedRuleSetRefs(item.Value, used)
+				}
+			}
+		}
+	}
+
+	// 4. Scan sniffer skip-domain / force-domain for rule-set:<name>.
+	if snifferNode, _ := findMapValue(root, "sniffer"); snifferNode != nil && snifferNode.Kind == yaml.MappingNode {
+		for _, key := range []string{"skip-domain", "force-domain"} {
+			if seq, _ := findMapValue(snifferNode, key); seq != nil && seq.Kind == yaml.SequenceNode {
+				for _, item := range seq.Content {
+					if item.Kind == yaml.ScalarNode {
+						collectPrefixedRuleSetRefs(item.Value, used)
+					}
+				}
+			}
+		}
+	}
+
+	kept := make([]*yaml.Node, 0, len(rpNode.Content))
+	for i := 0; i+1 < len(rpNode.Content); i += 2 {
+		name := strings.TrimSpace(rpNode.Content[i].Value)
+		if _, ok := used[name]; ok {
+			kept = append(kept, rpNode.Content[i], rpNode.Content[i+1])
+		}
+	}
+	rpNode.Content = kept
+}
+
+func collectRuleSetRefsFromSeq(seq *yaml.Node, used map[string]struct{}) {
+	const needle = "RULE-SET,"
+	for _, item := range seq.Content {
+		if item.Kind != yaml.ScalarNode {
+			continue
+		}
+		raw := item.Value
+		upper := strings.ToUpper(raw)
+		offset := 0
+		for {
+			idx := strings.Index(upper[offset:], needle)
+			if idx < 0 {
+				break
+			}
+			start := offset + idx + len(needle)
+			end := start
+			for end < len(raw) && raw[end] != ',' && raw[end] != ')' {
+				end++
+			}
+			if name := strings.TrimSpace(raw[start:end]); name != "" {
+				used[name] = struct{}{}
+			}
+			offset = end
+		}
+	}
+}
+
+func collectPrefixedRuleSetRefs(raw string, used map[string]struct{}) {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) <= len("rule-set:") {
+		return
+	}
+	if !strings.EqualFold(trimmed[:len("rule-set:")], "rule-set:") {
+		return
+	}
+	for _, part := range strings.Split(trimmed[len("rule-set:"):], ",") {
+		if name := strings.TrimSpace(part); name != "" {
+			used[name] = struct{}{}
+		}
+	}
+}
+
