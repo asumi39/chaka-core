@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  CHAKA_VERSION: "0.1.3"
+  CHAKA_VERSION: "0.1.4"
 
 jobs:
   build:
@@ -163,9 +163,9 @@ jobs:
           notes = f"""## Highlights
 
           - **Patch release `v{ver}`** (major.minor compatible with `0.1.x` clients — no version bump required in untouched client repositories).
-          - **Static `SMAppService.daemon` support (`HelperVersion = 1.3`)**: Added kernel-verified peer UID authorization (`LOCAL_PEERCRED` on Darwin, `SO_PEERCRED` on Linux) and `0666` static root socket handling when `--socket-uid` is omitted, enabling static code-signed macOS `Contents/Library/LaunchDaemons/*.kernel.plist` bundles.
-          - **Dynamic per-request `DataDir` propagation**: Added optional `dataDir` in `kernelrpc.ConfigParams`, `Client.SetDataDir`, `HybridKernel.SetDataDir`, and `MihomoKernel.SetHomeDir` with strict absolute-path, non-symlink, and peer-UID directory ownership validation.
-          - **Safety & daemon hygiene**: Hardened `chownMihomoArtifacts` to skip symlinks and use `os.Lchown`, and switched Unix `--kernel-helper` `defaultPaths` to absolute system paths when `$HOME` is unset under `launchd` (on top of `v0.1.2` updater guards and `v0.1.1` WinINet/macOS cleanup).
+          - **Mobile FD TUN hardening & Jetsam memory savings**: Explicitly disabled `recvmsgx`/`sendmsgx` and pinned `processors-per-channel: 1` in mobile FD handoff mode, pruned unreferenced `rule-providers`, triggered `runtime.GC()` + `debug.FreeOSMemory()` after mobile apply, and skipped duplicate `Validate` passes during mobile `loadPersisted`/`Connect`.
+          - **Accurate TUN startup failure detection**: Added FIFO log-sentinel checking (`applyConfigChecked`) with failure-path diagnostics in `MihomoKernel` so `Start`/`Reload` return real errors instead of silently succeeding on `mihomo` `ReCreateTun` failures.
+          - **Host-side rule-provider pre-warming**: Added `Controller.PrefetchRuleProviders` and `mobile.PrefetchAssets` so mobile host apps can cache referenced HTTP rule-providers before launching the restricted VPN extension (on top of `v0.1.3` `SMAppService.daemon` peer UID auth and `HelperVersion = 1.3`).
           - **Embedded `MetaCubeX/mihomo` `v1.19.36`** built with `CGO_ENABLED=0 -tags with_gvisor -trimpath -ldflags "-s -w"`.
           - **Zero hardcoded backend domains**: dynamic `chaka://auth?base=<origin>&token=<token>` onboarding, HTTP `308` handling, probe-before-commit `api_base` migration, and `fallback_bases` failover.
 
