@@ -5,6 +5,7 @@ package mobile
 import (
 	"context"
 	"encoding/json"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -16,8 +17,9 @@ import (
 )
 
 const (
-	// DefaultIOSMemoryLimitMB keeps Go heap headroom below Apple's 50 MB Jetsam ceiling.
-	DefaultIOSMemoryLimitMB int64 = 28
+	// DefaultIOSMemoryLimitMB keeps a calibrated ~36 MiB soft safety cushion below
+	// Apple's 50 MiB Jetsam ceiling (accounting for ~10-12 MiB Mach/Swift/ObjC overhead).
+	DefaultIOSMemoryLimitMB int64 = 36
 )
 
 // StateCallback receives serialized StateSnapshot JSON updates on mobile hosts.
@@ -39,14 +41,18 @@ var (
 	bgCancel context.CancelFunc
 )
 
-// ConfigureMobileMemory enforces Go's soft memory limit and aggressive GC.
-// Call this immediately when starting an iOS NEPacketTunnelProvider extension.
+// ConfigureMobileMemory enforces Go's soft memory limit, a balanced GC target,
+// and bounded parallelism so iOS extensions stay under Jetsam without GC thrashing
+// or saturating all CPU cores.
 func ConfigureMobileMemory(limitMB int64) {
 	if limitMB <= 0 {
 		limitMB = DefaultIOSMemoryLimitMB
 	}
 	debug.SetMemoryLimit(limitMB * 1024 * 1024)
-	debug.SetGCPercent(10)
+	debug.SetGCPercent(25)
+	if runtime.GOOS == "ios" && runtime.GOMAXPROCS(0) > 2 {
+		runtime.GOMAXPROCS(2)
+	}
 }
 
 // SetSocketProtector installs or clears the host VPN socket protection hook.

@@ -36,13 +36,14 @@ type EmbeddedTailnet struct {
 
 // Options controls deterministic overlay compilation.
 type Options struct {
-	Mode           string // "rule" | "global"
-	MixedPort      int
-	EnableTUN      bool
-	TunFD          int // > 0 for Android/iOS VpnService/NEPacketTunnelProvider FD handoff
-	TunMTU         int // Optional MTU override for mobile FD handoff (defaults to 4064 on iOS, 9000 elsewhere)
-	ControllerAddr string
-	ActiveTailnet  *EmbeddedTailnet
+	Mode                string // "rule" | "global"
+	MixedPort           int
+	EnableTUN           bool
+	TunFD               int // > 0 for Android/iOS VpnService/NEPacketTunnelProvider FD handoff
+	TunMTU              int // Optional MTU override for mobile FD handoff (defaults to 4064 on iOS, 9000 elsewhere)
+	ControllerAddr      string
+	DisableProcessMatch bool // Sets find-process-mode: off and strips PROCESS-*/UID rules where OS sandboxing forbids process inspection
+	ActiveTailnet       *EmbeddedTailnet
 }
 
 // ProxyName returns the canonical mihomo proxy name for an embedded Tailnet.
@@ -66,6 +67,9 @@ func Compile(baseYAML []byte, opts Options) ([]byte, error) {
 	}
 	root := doc.Content[0]
 
+	mobileFD := opts.EnableTUN && opts.TunFD > 0
+	disableProcessMatch := opts.DisableProcessMatch || (mobileFD && runtime.GOOS == "ios")
+
 	if opts.Mode == "rule" || opts.Mode == "global" {
 		setMapScalar(root, "mode", opts.Mode)
 	}
@@ -78,6 +82,25 @@ func Compile(baseYAML []byte, opts Options) ([]byte, error) {
 	setMapScalarTag(root, "allow-lan", "!!bool", "false")
 	if opts.ControllerAddr != "" {
 		setMapScalar(root, "external-controller", opts.ControllerAddr)
+	} else if mobileFD {
+		removeMapKeys(root,
+			"external-controller",
+			"external-controller-tls",
+			"external-controller-unix",
+			"external-controller-pipe",
+			"external-ui",
+			"external-ui-url",
+			"external-ui-name",
+			"external-doh-server",
+		)
+	}
+	if mobileFD {
+		// Suppress per-connection info logging into OS logd; mlog.Subscribe still receives
+		// all events for startup verification.
+		setMapScalar(root, "log-level", "warning")
+	}
+	if disableProcessMatch {
+		setMapScalar(root, "find-process-mode", "off")
 	}
 
 	embeddedActive := opts.ActiveTailnet != nil && opts.ActiveTailnet.Driver == "embedded"
@@ -88,7 +111,7 @@ func Compile(baseYAML []byte, opts Options) ([]byte, error) {
 
 	// 1. TUN section
 	tunNode := ensureMapMapping(root, "tun")
-	if opts.EnableTUN && opts.TunFD > 0 {
+	if mobileFD {
 		// Mobile FD handoff mode (Android VpnService / iOS NEPacketTunnelProvider).
 		// Keep tun: completely invariant across tailnet toggles and subscription reloads
 		// so mihomo's ReCreateTun sees tunConf.Equal(LastTunConf) == true and never
@@ -135,10 +158,15 @@ func Compile(baseYAML []byte, opts Options) ([]byte, error) {
 		}
 	}
 
-	// 2. DNS listener (loopback only) + nameserver-policy["+.ts.net"]
+	// 2. DNS listener (loopback only on desktop; omitted on mobile FD where dns-hijack relays directly)
+	// + nameserver-policy["+.ts.net"]
 	dnsNode := ensureMapMapping(root, "dns")
 	setMapScalarTag(dnsNode, "enable", "!!bool", "true")
-	setMapScalar(dnsNode, "listen", "127.0.0.1:1053")
+	if mobileFD {
+		removeMapKeys(dnsNode, "listen")
+	} else {
+		setMapScalar(dnsNode, "listen", "127.0.0.1:1053")
+	}
 	policyNode := ensureMapMapping(dnsNode, "nameserver-policy")
 	if embeddedActive {
 		setMapSeqStrings(policyNode, TailscaleDomainPolicyKey, []string{"ts://" + tsProxyName})
@@ -174,10 +202,13 @@ func Compile(baseYAML []byte, opts Options) ([]byte, error) {
 	// 5. Rules: rewrite Tailscale CIDRs + inject ts.net suffix and custom subnets when embedded
 	rulesSeq := ensureMapSequence(root, "rules")
 	rewriteRules(rulesSeq, embeddedActive, tsProxyName, opts.ActiveTailnet)
+	if disableProcessMatch {
+		stripProcessRules(root)
+	}
 
 	// 6. In mobile FD handoff mode, drop rule-providers that are never referenced so
 	// mihomo does not download and parse multi-MB unused lists under strict Jetsam limits.
-	if opts.EnableTUN && opts.TunFD > 0 {
+	if mobileFD {
 		pruneUnusedRuleProviders(root)
 	}
 
@@ -631,3 +662,46 @@ func collectPrefixedRuleSetRefs(raw string, used map[string]struct{}) {
 	}
 }
 
+var processRulePrefixes = []string{
+	"PROCESS-NAME,",
+	"PROCESS-PATH,",
+	"PROCESS-NAME-REGEX,",
+	"PROCESS-PATH-REGEX,",
+	"PROCESS-NAME-WILDCARD,",
+	"PROCESS-PATH-WILDCARD,",
+	"UID,",
+}
+
+func stripProcessRules(root *yaml.Node) {
+	if rulesNode, _ := findMapValue(root, "rules"); rulesNode != nil && rulesNode.Kind == yaml.SequenceNode {
+		stripProcessRulesFromSeq(rulesNode)
+	}
+	if subRulesNode, _ := findMapValue(root, "sub-rules"); subRulesNode != nil && subRulesNode.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(subRulesNode.Content); i += 2 {
+			if seq := subRulesNode.Content[i+1]; seq != nil && seq.Kind == yaml.SequenceNode {
+				stripProcessRulesFromSeq(seq)
+			}
+		}
+	}
+}
+
+func stripProcessRulesFromSeq(seq *yaml.Node) {
+	kept := make([]*yaml.Node, 0, len(seq.Content))
+	for _, item := range seq.Content {
+		if item.Kind == yaml.ScalarNode {
+			upper := strings.ToUpper(strings.TrimSpace(item.Value))
+			drop := false
+			for _, prefix := range processRulePrefixes {
+				if strings.HasPrefix(upper, prefix) {
+					drop = true
+					break
+				}
+			}
+			if drop {
+				continue
+			}
+		}
+		kept = append(kept, item)
+	}
+	seq.Content = kept
+}

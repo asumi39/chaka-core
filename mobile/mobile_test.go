@@ -57,3 +57,11 @@ func TestInitCallShutdownReinitLifecycle(t *testing.T) {
 		t.Fatalf("unexpected error after re-Init: %+v", reinit.Error)
 	}
 }
+
+func TestConfigureMobileMemoryDefaults(t *testing.T) {
+	if DefaultIOSMemoryLimitMB != 36 {
+		t.Fatalf("expected DefaultIOSMemoryLimitMB == 36, got %d", DefaultIOSMemoryLimitMB)
+	}
+	ConfigureMobileMemory(0)
+}
+

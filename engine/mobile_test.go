@@ -201,3 +201,74 @@ rules:
 		t.Fatalf("expected ruleset/unused.yaml not created, err=%v", err)
 	}
 }
+
+type countingSysProxy struct {
+	mockSysProxy
+	ensureCalls atomic.Int32
+}
+
+func (c *countingSysProxy) EnsureApplied(host string, port int, bypass []string) (bool, error) {
+	c.ensureCalls.Add(1)
+	return false, nil
+}
+
+func TestMobileModeStartBackgroundAndConnectSkipDesktopLoops(t *testing.T) {
+	var updateHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		updateHits.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	baseYAML := `
+mixed-port: 7893
+mode: rule
+proxies:
+  - name: "Node1"
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - Node1
+      - DIRECT
+rules:
+  - MATCH,PROXY
+`
+	if err := os.WriteFile(filepath.Join(dir, "base.yaml"), []byte(baseYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sp := &countingSysProxy{}
+	c, err := NewController(Options{
+		DataDir:    dir,
+		Kernel:     NewStubKernel(),
+		SysProxy:   sp,
+		MobileMode: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	c.account.ClientUpdate.FeedURL = srv.URL + "/update.json"
+	c.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	c.StartBackground(ctx)
+	c.SetTunFD(55)
+	if _, err := c.Connect(); err != nil {
+		cancel()
+		t.Fatalf("Connect failed: %v", err)
+	}
+	cancel()
+
+	if sp.ensureCalls.Load() != 0 {
+		t.Fatalf("expected desktop proxy-guard skipped in MobileMode, got %d EnsureApplied calls", sp.ensureCalls.Load())
+	}
+	if updateHits.Load() != 0 {
+		t.Fatalf("expected post-connect update check skipped in MobileMode, got %d hits", updateHits.Load())
+	}
+}
+

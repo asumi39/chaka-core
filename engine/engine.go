@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	CoreVersion      = "0.1.4"
+	CoreVersion      = "0.1.5"
 	globalProxyGroup = "GLOBAL"
 )
 
@@ -450,44 +450,48 @@ func (c *Controller) reapplySelectedNodeLocked() {
 }
 
 // StartBackground launches Proxy Guard (10s) and subscription auto-refresh (15m)
-// loops until ctx is canceled.
+// loops until ctx is canceled. In MobileMode, desktop Proxy Guard, the 15s forced
+// startup refresh, and the background update-check loop are skipped to avoid
+// memory spikes inside restricted VPN extensions.
 func (c *Controller) StartBackground(ctx context.Context) {
-	// Proxy Guard: detects Wi-Fi/SSID changes that clear macOS system proxy settings.
-	// Serialized via sysProxyMu so it can never race with Disconnect() and re-enable the proxy.
-	go func() {
-		ticker := time.NewTicker(10 * time.Second)
-		defer ticker.Stop()
-		guardOnce := func() {
-			c.sysProxyMu.Lock()
-			defer c.sysProxyMu.Unlock()
-			c.mu.Lock()
-			shouldGuard := c.connected && c.tunnelMode == v1.TunnelSystemProxy
-			port := c.mixedPort
-			ov := c.tsMgr.ActiveOverlay()
-			isSystemTS := ov != nil && ov.Driver == string(v1.DriverSystem)
-			c.mu.Unlock()
-			if !shouldGuard {
-				return
-			}
-			reapplied, err := c.sysProxy.EnsureApplied("127.0.0.1", port, sysproxy.DefaultBypassDomains(isSystemTS))
-			if err != nil {
-				log.Printf("proxy-guard: check failed: %v", err)
-			} else if reapplied {
-				log.Printf("proxy-guard: re-applied system proxy after OS network drift")
+	if !c.mobileMode {
+		// Proxy Guard: detects Wi-Fi/SSID changes that clear macOS system proxy settings.
+		// Serialized via sysProxyMu so it can never race with Disconnect() and re-enable the proxy.
+		go func() {
+			ticker := time.NewTicker(10 * time.Second)
+			defer ticker.Stop()
+			guardOnce := func() {
+				c.sysProxyMu.Lock()
+				defer c.sysProxyMu.Unlock()
 				c.mu.Lock()
-				c.saveRuntimeStateLocked()
+				shouldGuard := c.connected && c.tunnelMode == v1.TunnelSystemProxy
+				port := c.mixedPort
+				ov := c.tsMgr.ActiveOverlay()
+				isSystemTS := ov != nil && ov.Driver == string(v1.DriverSystem)
 				c.mu.Unlock()
+				if !shouldGuard {
+					return
+				}
+				reapplied, err := c.sysProxy.EnsureApplied("127.0.0.1", port, sysproxy.DefaultBypassDomains(isSystemTS))
+				if err != nil {
+					log.Printf("proxy-guard: check failed: %v", err)
+				} else if reapplied {
+					log.Printf("proxy-guard: re-applied system proxy after OS network drift")
+					c.mu.Lock()
+					c.saveRuntimeStateLocked()
+					c.mu.Unlock()
+				}
 			}
-		}
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				guardOnce()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					guardOnce()
+				}
 			}
-		}
-	}()
+		}()
+	}
 
 	// Auto-refresh bound subscription metadata, live runtime JSON, and config (ETag/304).
 	go func() {
@@ -517,14 +521,16 @@ func (c *Controller) StartBackground(ctx context.Context) {
 			cancel()
 		}
 
-		// Sync once shortly after launch so live runtime JSON is always fresh.
-		startupTimer := time.NewTimer(15 * time.Second)
-		select {
-		case <-ctx.Done():
-			startupTimer.Stop()
-			return
-		case <-startupTimer.C:
-			refreshOnce(true)
+		if !c.mobileMode {
+			// Sync once shortly after launch so live runtime JSON is always fresh.
+			startupTimer := time.NewTimer(15 * time.Second)
+			select {
+			case <-ctx.Done():
+				startupTimer.Stop()
+				return
+			case <-startupTimer.C:
+				refreshOnce(true)
+			}
 		}
 
 		ticker := time.NewTicker(5 * time.Minute)
@@ -539,7 +545,9 @@ func (c *Controller) StartBackground(ctx context.Context) {
 		}
 	}()
 
-	c.startUpdateLoop(ctx)
+	if !c.mobileMode {
+		c.startUpdateLoop(ctx)
+	}
 }
 
 // Subscribe registers a callback invoked after state mutations.
@@ -839,9 +847,11 @@ func (c *Controller) bindSubscription(ctx context.Context, parsed sub.ParsedSubs
 			c.mu.Unlock()
 			return c.Snapshot(), err
 		}
-		if err := c.kernel.Validate(compiledCandidate); err != nil {
-			c.mu.Unlock()
-			return c.Snapshot(), fmt.Errorf("downloaded config failed validation: %w", err)
+		if !(c.mobileMode && c.connected) {
+			if err := c.kernel.Validate(compiledCandidate); err != nil {
+				c.mu.Unlock()
+				return c.Snapshot(), fmt.Errorf("downloaded config failed validation: %w", err)
+			}
 		}
 	}
 
@@ -1035,7 +1045,7 @@ func (c *Controller) Connect() (v1.StateSnapshot, error) {
 		c.lastError = ""
 	}
 	c.saveRuntimeStateLocked()
-	shouldAsyncUpdate := c.autoCheckEnabledLocked() && c.hasAnyUpdateSourceLocked()
+	shouldAsyncUpdate := !c.mobileMode && c.autoCheckEnabledLocked() && c.hasAnyUpdateSourceLocked()
 	snap := c.snapshotLocked()
 	c.mu.Unlock()
 	c.notify(snap)

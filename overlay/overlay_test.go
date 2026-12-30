@@ -591,3 +591,141 @@ func TestCompileTunFakeIPFilterAndSniffer(t *testing.T) {
 	}
 }
 
+func TestCompileMobileFDOverlayOptimizations(t *testing.T) {
+	base := `
+mode: rule
+log-level: info
+external-controller: '0.0.0.0:9090'
+external-ui: ui
+dns:
+  enable: true
+  listen: 0.0.0.0:1053
+proxies:
+  - name: "Node1"
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - Node1
+      - DIRECT
+rules:
+  - MATCH,PROXY
+`
+	out, err := Compile([]byte(base), Options{
+		Mode:      "rule",
+		MixedPort: 7893,
+		EnableTUN: true,
+		TunFD:     12,
+	})
+	if err != nil {
+		t.Fatalf("Compile mobile FD failed: %v", err)
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal(out, &doc); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if _, ok := doc["external-controller"]; ok {
+		t.Fatalf("expected external-controller removed when ControllerAddr is empty, got %#v", doc["external-controller"])
+	}
+	if _, ok := doc["external-ui"]; ok {
+		t.Fatalf("expected external-ui removed when ControllerAddr is empty, got %#v", doc["external-ui"])
+	}
+	if doc["log-level"] != "warning" {
+		t.Fatalf("expected log-level=warning in mobile FD mode, got %#v", doc["log-level"])
+	}
+	dnsMap, _ := doc["dns"].(map[string]any)
+	if _, ok := dnsMap["listen"]; ok {
+		t.Fatalf("expected dns.listen removed in mobile FD mode, got %#v", dnsMap["listen"])
+	}
+
+	// Explicit ControllerAddr must still be preserved when provided.
+	outWithCtrl, err := Compile([]byte(base), Options{
+		Mode:           "rule",
+		MixedPort:      7893,
+		EnableTUN:      true,
+		TunFD:          12,
+		ControllerAddr: "127.0.0.1:9091",
+	})
+	if err != nil {
+		t.Fatalf("Compile mobile FD with controller failed: %v", err)
+	}
+	var docWithCtrl map[string]any
+	if err := yaml.Unmarshal(outWithCtrl, &docWithCtrl); err != nil {
+		t.Fatalf("unmarshal with controller failed: %v", err)
+	}
+	if docWithCtrl["external-controller"] != "127.0.0.1:9091" {
+		t.Fatalf("expected explicit external-controller preserved, got %#v", docWithCtrl["external-controller"])
+	}
+}
+
+func TestCompileDisableProcessMatch(t *testing.T) {
+	base := `
+mode: rule
+dns:
+  enable: true
+proxies:
+  - name: "Node1"
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - Node1
+      - DIRECT
+sub-rules:
+  extra:
+    - PROCESS-PATH,/usr/bin/foo,DIRECT
+    - PROCESS-NAME-WILDCARD,WeChat*,DIRECT
+    - DOMAIN-SUFFIX,example.com,DIRECT
+rules:
+  - RULE-SET,applications,DIRECT
+  - PROCESS-NAME,WeChat,DIRECT
+  - PROCESS-PATH,/Applications/App.app,DIRECT
+  - PROCESS-NAME-REGEX,^foo.*,DIRECT
+  - PROCESS-PATH-REGEX,^/opt/.*,DIRECT
+  - PROCESS-NAME-WILDCARD,*bar,DIRECT
+  - PROCESS-PATH-WILDCARD,/var/*,DIRECT
+  - UID,501,DIRECT
+  - DOMAIN,example.org,DIRECT
+  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
+  - MATCH,PROXY
+`
+	out, err := Compile([]byte(base), Options{
+		Mode:                "rule",
+		EnableTUN:           true,
+		TunFD:               15,
+		DisableProcessMatch: true,
+	})
+	if err != nil {
+		t.Fatalf("Compile DisableProcessMatch failed: %v", err)
+	}
+	var doc struct {
+		FindProcessMode string              `yaml:"find-process-mode"`
+		Rules           []string            `yaml:"rules"`
+		SubRules        map[string][]string `yaml:"sub-rules"`
+	}
+	if err := yaml.Unmarshal(out, &doc); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if doc.FindProcessMode != "off" {
+		t.Fatalf("expected find-process-mode=off, got %q", doc.FindProcessMode)
+	}
+	wantRules := []string{
+		"RULE-SET,applications,DIRECT",
+		"DOMAIN,example.org,DIRECT",
+		"IP-CIDR,100.64.0.0/10,DIRECT,no-resolve",
+		"MATCH,PROXY",
+	}
+	if !slices.Equal(doc.Rules, wantRules) {
+		t.Fatalf("unexpected rules:\ngot:  %v\nwant: %v", doc.Rules, wantRules)
+	}
+	wantSub := []string{"DOMAIN-SUFFIX,example.com,DIRECT"}
+	if !slices.Equal(doc.SubRules["extra"], wantSub) {
+		t.Fatalf("unexpected sub-rules:\ngot:  %v\nwant: %v", doc.SubRules["extra"], wantSub)
+	}
+}
