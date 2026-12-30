@@ -633,8 +633,8 @@ rules:
 	if _, ok := doc["external-ui"]; ok {
 		t.Fatalf("expected external-ui removed when ControllerAddr is empty, got %#v", doc["external-ui"])
 	}
-	if doc["log-level"] != "warning" {
-		t.Fatalf("expected log-level=warning in mobile FD mode, got %#v", doc["log-level"])
+	if doc["log-level"] != "error" {
+		t.Fatalf("expected log-level=error in mobile FD mode, got %#v", doc["log-level"])
 	}
 	dnsMap, _ := doc["dns"].(map[string]any)
 	if _, ok := dnsMap["listen"]; ok {
