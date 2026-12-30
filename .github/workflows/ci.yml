@@ -163,9 +163,9 @@ jobs:
           notes = f"""## Highlights
 
           - **Patch release `v{ver}`** (major.minor compatible with `0.1.x` clients — no version bump required in untouched client repositories).
-          - **Mobile FD TUN hardening & Jetsam memory savings**: Explicitly disabled `recvmsgx`/`sendmsgx` and pinned `processors-per-channel: 1` in mobile FD handoff mode, pruned unreferenced `rule-providers`, triggered `runtime.GC()` + `debug.FreeOSMemory()` after mobile apply, and skipped duplicate `Validate` passes during mobile `loadPersisted`/`Connect`.
-          - **Accurate TUN startup failure detection**: Added FIFO log-sentinel checking (`applyConfigChecked`) with failure-path diagnostics in `MihomoKernel` so `Start`/`Reload` return real errors instead of silently succeeding on `mihomo` `ReCreateTun` failures.
-          - **Host-side rule-provider pre-warming**: Added `Controller.PrefetchRuleProviders` and `mobile.PrefetchAssets` so mobile host apps can cache referenced HTTP rule-providers before launching the restricted VPN extension (on top of `v0.1.3` `SMAppService.daemon` peer UID auth and `HelperVersion = 1.3`).
+          - **iOS GC/CPU thermal tuning**: Calibrated `DefaultIOSMemoryLimitMB` to `36 MiB`, changed `GOGC` from `10` to `25`, and capped `runtime.GOMAXPROCS(2)` on iOS to eliminate GC thrashing and all-core overheating inside the 50 MiB Jetsam ceiling.
+          - **Eliminated Darwin `sysctl pcblist_n` lookups & mobile listener overhead**: Added `DisableProcessMatch` (`find-process-mode: off` + `PROCESS-*`/`UID` rule stripping, automatic on iOS mobile FD mode), dropped unused mobile `external-controller` / `dns.listen` sockets, and lowered mobile FD `log-level` to `warning`.
+          - **Quieter `MobileMode` lifecycle**: Skipped desktop `proxy-guard`, the 15s forced startup refresh, background update loops, post-connect update checks, and redundant pre-reload `Validate` inside `MobileMode` (building on `v0.1.4` mobile FD tuning & prefetching).
           - **Embedded `MetaCubeX/mihomo` `v1.19.36`** built with `CGO_ENABLED=0 -tags with_gvisor -trimpath -ldflags "-s -w"`.
           - **Zero hardcoded backend domains**: dynamic `chaka://auth?base=<origin>&token=<token>` onboarding, HTTP `308` handling, probe-before-commit `api_base` migration, and `fallback_bases` failover.
 
