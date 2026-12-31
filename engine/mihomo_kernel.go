@@ -370,8 +370,7 @@ func TrafficStats() (uploadBytes, downloadBytes, connections int64) {
 	if mgr == nil {
 		return 0, 0, 0
 	}
-	uploadBytes = mgr.UploadTotal()
-	downloadBytes = mgr.DownloadTotal()
+	uploadBytes, downloadBytes = mgr.Total()
 	mgr.Range(func(c statistic.Tracker) bool {
 		connections++
 		return true
