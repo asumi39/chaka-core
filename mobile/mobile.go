@@ -167,6 +167,9 @@ func Stop() {
 	if c != nil {
 		c.Disconnect()
 	}
+	// Host-app handoff: return Go heap pages to the OS so phys_footprint
+	// drops after shutdown instead of staying at the offline peak.
+	debug.FreeOSMemory()
 }
 
 // ReconcileNetwork refreshes DNS caches after underlying network transitions

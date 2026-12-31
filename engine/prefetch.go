@@ -137,15 +137,30 @@ func downloadRuleProvider(ctx context.Context, client *http.Client, rawURL, targ
 	if resp.StatusCode != http.StatusOK {
 		return http.ErrNotSupported
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, prefetchMaxBytes+1))
-	if err != nil {
-		return err
-	}
-	if len(data) == 0 || len(data) > prefetchMaxBytes {
-		return os.ErrInvalid
-	}
 	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 		return err
 	}
-	return writeFileAtomicOwned(target, data, 0o600, ownerUID)
+	// Stream to disk: rule-provider files can be ~20 MiB and prefetch runs
+	// in the host app, where holding each body in memory inflates footprint.
+	tmp := target + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	n, copyErr := io.Copy(f, io.LimitReader(resp.Body, prefetchMaxBytes+1))
+	closeErr := f.Close()
+	if copyErr != nil || closeErr != nil || n == 0 || n > prefetchMaxBytes {
+		_ = os.Remove(tmp)
+		if copyErr != nil {
+			return copyErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		return os.ErrInvalid
+	}
+	if ownerUID > 0 {
+		_ = os.Chown(tmp, ownerUID, -1)
+	}
+	return os.Rename(tmp, target)
 }
