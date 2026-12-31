@@ -361,3 +361,20 @@ func releaseListeners() {
 	listener.ReCreateMixed(0, tunnel.Tunnel)
 	listener.ReCreateTun(LC.Tun{Enable: false}, tunnel.Tunnel)
 }
+
+// TrafficStats returns cumulative proxied bytes and live connection count
+// from mihomo's statistic manager, for host heat/loop diagnostics. A packet
+// loop shows up as bytes/connections climbing fast while the user is idle.
+func TrafficStats() (uploadBytes, downloadBytes, connections int64) {
+	mgr := statistic.DefaultManager
+	if mgr == nil {
+		return 0, 0, 0
+	}
+	uploadBytes = mgr.UploadTotal()
+	downloadBytes = mgr.DownloadTotal()
+	mgr.Range(func(c statistic.Tracker) bool {
+		connections++
+		return true
+	})
+	return uploadBytes, downloadBytes, connections
+}

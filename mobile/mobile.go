@@ -244,6 +244,7 @@ func Call(requestJSON string) string {
 func RuntimeStatsJSON() string {
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
+	up, down, conns := engine.TrafficStats()
 	raw, err := json.Marshal(map[string]int64{
 		"heapAllocBytes": int64(ms.HeapAlloc),
 		"heapSysBytes":   int64(ms.HeapSys),
@@ -253,6 +254,9 @@ func RuntimeStatsJSON() string {
 		"pauseTotalNs":   int64(ms.PauseTotalNs),
 		"goroutines":     int64(runtime.NumGoroutine()),
 		"gomaxprocs":     int64(runtime.GOMAXPROCS(0)),
+		"uploadBytes":    up,
+		"downloadBytes":  down,
+		"connections":    conns,
 	})
 	if err != nil {
 		return "{}"
