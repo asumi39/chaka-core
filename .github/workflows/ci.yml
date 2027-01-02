@@ -163,9 +163,9 @@ jobs:
           notes = f"""## Highlights
 
           - **Patch release `v{ver}`** (major.minor compatible with `0.1.x` clients — no version bump required in untouched client repositories).
-          - **iOS GC/CPU thermal tuning**: Calibrated `DefaultIOSMemoryLimitMB` to `36 MiB`, changed `GOGC` from `10` to `25`, and capped `runtime.GOMAXPROCS(2)` on iOS to eliminate GC thrashing and all-core overheating inside the 50 MiB Jetsam ceiling.
-          - **Eliminated Darwin `sysctl pcblist_n` lookups & mobile listener overhead**: Added `DisableProcessMatch` (`find-process-mode: off` + `PROCESS-*`/`UID` rule stripping, automatic on iOS mobile FD mode), dropped unused mobile `external-controller` / `dns.listen` sockets, and lowered mobile FD `log-level` to `warning`.
-          - **Quieter `MobileMode` lifecycle**: Skipped desktop `proxy-guard`, the 15s forced startup refresh, background update loops, post-connect update checks, and redundant pre-reload `Validate` inside `MobileMode` (building on `v0.1.4` mobile FD tuning & prefetching).
+          - **iOS thermal & GC/memory stability**: Tuned `GOGC` to `50` with `DefaultIOSMemoryLimitMB = 36` and `GOMAXPROCS<=2` on iOS; added `runtime.GC()` + `debug.FreeOSMemory()` on `Stop()`/`Shutdown()` so host-app handoff releases heap pages immediately; streamed rule-provider prefetch to disk (`engine/prefetch.go`).
+          - **Mobile FD config sanitization & quiet extension lifecycle**: Added `sanitizeMobileConfig` (lazy `>= 900s` health checks, `>= 86400s` provider/rule-set intervals, `select` group `interval` removal, disabling `tcp-concurrent`, `geo-auto-update`, `ntp`, unused inbound ports, bbolt `profile` persistence, `parse-pure-ip` sniffing, and lowering mobile FD `log-level` to `error`), skipped in-extension background subscription refresh in `MobileMode`, added `172.19.0.2` to mobile TUN system DNS blacklist (`engine/mihomo_kernel.go`), and skipped `LookPath("tailscale")` on iOS/Android (`tailscale/system.go`).
+          - **Runtime diagnostics export**: Added `mobile.RuntimeStatsJSON()` and `engine.TrafficStats()` (heap, GC count/pauses, goroutines, proxied bytes, live connection count).
           - **Embedded `MetaCubeX/mihomo` `v1.19.36`** built with `CGO_ENABLED=0 -tags with_gvisor -trimpath -ldflags "-s -w"`.
           - **Zero hardcoded backend domains**: dynamic `chaka://auth?base=<origin>&token=<token>` onboarding, HTTP `308` handling, probe-before-commit `api_base` migration, and `fallback_bases` failover.
 

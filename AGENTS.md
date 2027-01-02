@@ -8,12 +8,12 @@
 
 | Repository | Visibility | Stack | Status |
 | --- | --- | --- | --- |
-| `asumi39/chaka-core` | Public (MIT) | Go 1.24 · `mihomo v1.19.36` · `sing-tun@v0.4.30` | **Production · `v0.1.5`** |
-| `asumi39/chaka-macos` | Public (MIT) | SwiftPM · SwiftUI · AppKit · WKWebView | **Production · `v0.1.1`** |
-| `asumi39/chaka-windows` | Public (MIT) | .NET 8 · WinUI 3 (`ARM64` + `x64`) · WebView2 · Inno Setup 6 | **Preview · `v0.1.1`** |
+| `asumi39/chaka-core` | Public (MIT) | Go 1.24 · `mihomo v1.19.36` · `sing-tun@v0.4.30` | **Production · `v0.1.6`** |
+| `asumi39/chaka-macos` | Public (MIT) | SwiftPM · SwiftUI · AppKit · WKWebView | **Production · `v0.1.4` (`main`)** |
+| `asumi39/chaka-windows` | Public (MIT) | .NET 8 · WinUI 3 (`ARM64` + `x64`) · WebView2 · Inno Setup 6 | **Preview · `v0.1.2`** |
 | `asumi39/chaka-linux` | Public (MIT) | Rust · GTK4 / Libadwaita · systemd | Scaffold |
-| `asumi39/chaka-android` | Public (MIT) | Kotlin · Jetpack Compose · VpnService | **Preview · `v0.1.0`** |
-| `asumi39/chaka-ios` | Public (MIT) | SwiftUI · `NEPacketTunnelProvider` | **Preview · `v0.1.0`** |
+| `asumi39/chaka-android` | Public (MIT) | Kotlin · Jetpack Compose · VpnService | **Preview · `v0.1.1`** |
+| `asumi39/chaka-ios` | Public (MIT) | SwiftUI · `NEPacketTunnelProvider` | **Preview · `v0.1.9`** |
 
 ## Shared Product Principles & Non-Negotiable Invariants
 
@@ -54,7 +54,7 @@
 - `sub/`: Bootstrap, runtime JSON fetch, fallback origin handling, and HTTP 426 minimum-version handling (`client.go`).
 - `updater/`: Semver comparison (`semver.go`) and manifest / GitHub Releases checker (`checker.go`). Prefers `.zip` on `darwin`/`windows`, matches arch tokens (`amd64`/`arm64`), and resolves per-asset checksums from `SHA256SUMS.txt`.
 - `overlay/`: Proxy overlay & routing rules (`overlay.go`).
-- `mobile/`: `gomobile` entrypoint (`mobile.go`) for Android `.aar` / iOS `.xcframework`, including `ConfigureMobileMemory(36)` (`GOGC=25`, `GOMAXPROCS<=2` on iOS) for the iOS Jetsam ceiling without GC thrashing.
+- `mobile/`: `gomobile` entrypoint (`mobile.go`) for Android `.aar` / iOS `.xcframework`, including `ConfigureMobileMemory(36)` (`GOGC=50`, `GOMAXPROCS<=2` on iOS), `FreeOSMemory()` on `Stop()`/`Shutdown()`, and `RuntimeStatsJSON()` diagnostics export.
 - `brand/`: V2-2d SVG sources, `tokens.json`, and `export_assets.py`.
 
 ## Build, Test & Cross-Compile Commands
@@ -87,7 +87,7 @@ GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build -tags with_gvisor -trimpath -ld
 
 ## Current Status & Next Steps
 
-- **HEAD status**: `v0.1.5` patch release — fixes iOS overheating / GC thrashing (`ConfigureMobileMemory(36)`, `GOGC=25`, `GOMAXPROCS<=2` on iOS), eliminates per-connection Darwin `sysctl pcblist_n` lookups (`find-process-mode: off` + `PROCESS-*`/`UID` rule stripping on iOS), disables redundant mobile listeners (`external-controller`, `dns.listen`), lowers mobile FD `log-level` to `warning`, skips desktop background storms/redundant validation inside `MobileMode`, and builds on `v0.1.4` mobile FD tuning & prefetching.
+- **HEAD status**: `v0.1.6` patch release — tunes iOS GC/memory (`ConfigureMobileMemory(36)`, `GOGC=50`, `GOMAXPROCS<=2` on iOS, `runtime.GC()` + `debug.FreeOSMemory()` on `Stop()`/`Shutdown()`), streams rule-provider prefetch to disk, adds `sanitizeMobileConfig` (lazy `>= 900s` health checks, `>= 86400s` provider/rule-set intervals, `select` group `interval` removal, disabling `tcp-concurrent`/`geo-auto-update`/`ntp`/unused inbounds/bbolt `profile` persistence/`parse-pure-ip` sniffing, `log-level: error`), skips in-extension background subscription refresh in `MobileMode`, adds `172.19.0.2` to mobile TUN system DNS blacklist, skips `LookPath("tailscale")` on iOS/Android, and exports `mobile.RuntimeStatsJSON()` + `engine.TrafficStats()` diagnostics.
 - **Next steps**:
   - Address any real-device feedback from Windows ARM64 testing (`ChakaKernelHelper` SCM service, WinINet proxy cleanup, `DnsFlushResolverCache`).
   - Keep `mobile/` API surface ready for `chaka-android` (`ChakaCore.aar`) and `chaka-ios` (`ChakaCore.xcframework`).
