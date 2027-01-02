@@ -221,6 +221,10 @@ func Shutdown() {
 	if c != nil {
 		c.Disconnect()
 	}
+	// Host-app handoff: collect the discarded offline controller/YAML state
+	// and return Go heap pages to the OS so phys_footprint drops immediately.
+	runtime.GC()
+	debug.FreeOSMemory()
 }
 
 // Call executes a JSON-RPC v1 request string and returns the JSON response string.

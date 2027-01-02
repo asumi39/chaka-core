@@ -736,6 +736,11 @@ mode: rule
 log-level: info
 tcp-concurrent: true
 geo-auto-update: true
+redir-port: 7892
+tproxy-port: 7894
+ntp:
+  enable: true
+  server: time.apple.com
 profile:
   store-selected: true
   store-fake-ip: true
@@ -752,6 +757,7 @@ proxy-groups:
   - name: PROXY
     type: select
     proxies: [node-a, DIRECT]
+    interval: 300
   - name: AUTO
     type: url-test
     proxies: [node-a]
@@ -786,7 +792,12 @@ rules:
 		TCPConcurrent  *bool  `yaml:"tcp-concurrent"`
 		GeoAutoUpdate  *bool  `yaml:"geo-auto-update"`
 		GeodataLoader  string `yaml:"geodata-loader"`
-		Profile        struct {
+		RedirPort      int    `yaml:"redir-port"`
+		TProxyPort     int    `yaml:"tproxy-port"`
+		NTP            struct {
+			Enable *bool `yaml:"enable"`
+		} `yaml:"ntp"`
+		Profile struct {
 			StoreSelected *bool `yaml:"store-selected"`
 			StoreFakeIP   *bool `yaml:"store-fake-ip"`
 		} `yaml:"profile"`
@@ -819,6 +830,9 @@ rules:
 	if doc.GeoAutoUpdate == nil || *doc.GeoAutoUpdate || doc.GeodataLoader != "memconservative" {
 		t.Fatalf("geo not sanitized: %v %q", doc.GeoAutoUpdate, doc.GeodataLoader)
 	}
+	if doc.RedirPort != 0 || doc.TProxyPort != 0 || doc.NTP.Enable == nil || *doc.NTP.Enable {
+		t.Fatalf("unused listeners/ntp not disabled: redir=%d tproxy=%d ntp=%v", doc.RedirPort, doc.TProxyPort, doc.NTP.Enable)
+	}
 	if doc.Profile.StoreSelected == nil || *doc.Profile.StoreSelected ||
 		doc.Profile.StoreFakeIP == nil || *doc.Profile.StoreFakeIP {
 		t.Fatalf("profile persistence not disabled")
@@ -828,6 +842,9 @@ rules:
 		t.Fatalf("sniffer not tamed")
 	}
 	for _, g := range doc.Groups {
+		if g.Name == "PROXY" && g.Interval != 0 {
+			t.Fatalf("select group interval not stripped: %+v", g)
+		}
 		if g.Name == "AUTO" && (g.Interval < 900 || g.Lazy == nil || !*g.Lazy) {
 			t.Fatalf("url-test group not lazy/900: %+v", g)
 		}

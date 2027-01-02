@@ -569,6 +569,18 @@ func sanitizeMobileConfig(root *yaml.Node) {
 	setMapScalarTag(root, "geo-auto-update", "!!bool", "false")
 	setMapScalar(root, "geodata-loader", "memconservative")
 
+	// Disable inherited NTP sync and unused desktop inbound servers inside mobile extensions.
+	removeMapKeys(root,
+		"redir-port",
+		"tproxy-port",
+		"ss-config",
+		"vmess-config",
+		"tuic-server",
+	)
+	if ntpNode, _ := findMapValue(root, "ntp"); ntpNode != nil && ntpNode.Kind == yaml.MappingNode {
+		setMapScalarTag(ntpNode, "enable", "!!bool", "false")
+	}
+
 	// bbolt cache.db writes + fake-ip persistence cost IO and RAM; the host
 	// app owns selected-node persistence.
 	profile := ensureMapMapping(root, "profile")
@@ -579,6 +591,8 @@ func sanitizeMobileConfig(root *yaml.Node) {
 	// at most every 15 minutes. Subscription defaults are commonly
 	// interval: 300, lazy: false across many groups, i.e. a permanent
 	// all-node probe storm starting the moment the tunnel connects.
+	// Also strip interval on select groups: mihomo still starts an automatic
+	// health-check ticker if a select group inherits an explicit interval > 0.
 	if groups, _ := findMapValue(root, "proxy-groups"); groups != nil && groups.Kind == yaml.SequenceNode {
 		for _, item := range groups.Content {
 			if item.Kind != yaml.MappingNode {
@@ -592,6 +606,8 @@ func sanitizeMobileConfig(root *yaml.Node) {
 			case "url-test", "fallback", "load-balance":
 				setMapScalarTag(item, "lazy", "!!bool", "true")
 				ensureMinInterval(item, "interval", 900)
+			case "select":
+				removeMapKeys(item, "interval")
 			}
 			if hc, _ := findMapValue(item, "health-check"); hc != nil && hc.Kind == yaml.MappingNode {
 				setMapScalarTag(hc, "lazy", "!!bool", "true")

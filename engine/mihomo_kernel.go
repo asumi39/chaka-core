@@ -103,6 +103,8 @@ func (m *MihomoKernel) Validate(cfgYAML []byte) (err error) {
 	return nil
 }
 
+const mobileTunDNSIPv4 = "172.19.0.2"
+
 func (m *MihomoKernel) Start(cfgYAML []byte) (err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -121,6 +123,10 @@ func (m *MihomoKernel) Start(cfgYAML []byte) (err error) {
 		return err
 	}
 	if m.mobileMode {
+		// mihomo v1.19.36 ignores RawTun.Inet4Address and derives the TUN IPv4
+		// DNS blacklist from dns.fake-ip-range (198.18.0.2), missing iOS/Android's
+		// virtual DNS 172.19.0.2 if a subscription references system DNS.
+		resolver.AddSystemDnsBlacklist(mobileTunDNSIPv4)
 		runtime.GC()
 		debug.FreeOSMemory()
 	}
@@ -256,7 +262,9 @@ func (m *MihomoKernel) Stop() (err error) {
 	_ = m.closeAllLocked()
 	releaseListeners()
 	executor.Shutdown()
-	if !m.mobileMode {
+	if m.mobileMode {
+		resolver.RemoveSystemDnsBlacklist(mobileTunDNSIPv4)
+	} else {
 		kernelrpc.FlushSystemDNSCache()
 	}
 	m.running = false

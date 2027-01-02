@@ -2,6 +2,7 @@ package tailscale
 
 import (
 	"os/exec"
+	"runtime"
 	"strings"
 
 	v1 "github.com/asumi39/chaka-core/protocol/v1"
@@ -38,6 +39,9 @@ func NewSystemDriver(runner CommandRunner) *SystemDriver {
 
 // Available reports whether the host tailscale CLI is installed.
 func (s *SystemDriver) Available() bool {
+	if runtime.GOOS == "ios" || runtime.GOOS == "android" {
+		return false
+	}
 	_, err := s.runner.LookPath("tailscale")
 	return err == nil
 }
