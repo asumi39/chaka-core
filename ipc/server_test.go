@@ -255,3 +255,74 @@ func TestUpdateRPCsRoundTrip(t *testing.T) {
 	cancel()
 	<-done
 }
+
+func TestLogsRPCsRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "chaka.sock")
+	ctrl, err := engine.NewController(engine.Options{
+		DataDir: dir,
+		Kernel:  engine.NewStubKernel(),
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	defer ctrl.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := NewServer(ctrl)
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.ListenUnix(ctx, sock)
+	}()
+
+	var conn net.Conn
+	for i := 0; i < 40; i++ {
+		conn, err = net.Dial("unix", sock)
+		if err == nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("dial unix socket failed: %v", err)
+	}
+	defer conn.Close()
+
+	tailResp := sendRPC(t, conn, "1", "logs.tail", v1.LogsTailParams{Limit: 50})
+	if tailResp.Error != nil {
+		t.Fatalf("logs.tail failed: %+v", tailResp.Error)
+	}
+	rawRes, _ := json.Marshal(tailResp.Result)
+	var res v1.LogsResult
+	if err := json.Unmarshal(rawRes, &res); err != nil {
+		t.Fatalf("decode LogsResult: %v", err)
+	}
+	if len(res.Entries) == 0 || res.Stats == nil || res.Stats.CoreVersion != engine.CoreVersion {
+		t.Fatalf("unexpected logs.tail result: %+v", res)
+	}
+
+	lvlResp := sendRPC(t, conn, "2", "logs.setLevel", v1.LogsSetLevelParams{Level: "debug"})
+	if lvlResp.Error != nil {
+		t.Fatalf("logs.setLevel failed: %+v", lvlResp.Error)
+	}
+
+	clrResp := sendRPC(t, conn, "3", "logs.clear", nil)
+	if clrResp.Error != nil {
+		t.Fatalf("logs.clear failed: %+v", clrResp.Error)
+	}
+
+	afterResp := sendRPC(t, conn, "4", "logs.tail", v1.LogsTailParams{Limit: 50})
+	if afterResp.Error != nil {
+		t.Fatalf("post-clear logs.tail failed: %+v", afterResp.Error)
+	}
+	rawAfter, _ := json.Marshal(afterResp.Result)
+	var after v1.LogsResult
+	_ = json.Unmarshal(rawAfter, &after)
+	if len(after.Entries) != 0 || after.LogLevel != "debug" {
+		t.Fatalf("expected cleared entries and debug level, got %+v", after)
+	}
+
+	cancel()
+	<-done
+}

@@ -5,16 +5,45 @@ package main
 import (
 	"context"
 	"flag"
+	"io"
 	"log"
 	"os"
 	"os/signal"
 	"syscall"
 
+	"github.com/asumi39/chaka-core/diaglog"
 	"github.com/asumi39/chaka-core/engine"
 	"github.com/asumi39/chaka-core/ipc"
 	"github.com/asumi39/chaka-core/kernelrpc"
 	"github.com/asumi39/chaka-core/sysproxy"
 )
+
+type kernelLogSinkAdapter struct {
+	store *diaglog.Store
+}
+
+func (a kernelLogSinkAdapter) Tail(afterSeq uint64, limit int) ([]kernelrpc.LogEntry, uint64, string) {
+	entries, nextSeq, _ := a.store.Tail(afterSeq, limit, "", "")
+	out := make([]kernelrpc.LogEntry, len(entries))
+	for i, e := range entries {
+		out[i] = kernelrpc.LogEntry{
+			Seq:     e.Seq,
+			Time:    e.Time,
+			Level:   e.Level,
+			Source:  e.Source,
+			Message: e.Message,
+		}
+	}
+	return out, nextSeq, a.store.Level()
+}
+
+func (a kernelLogSinkAdapter) SetLevel(level string) (string, error) {
+	return a.store.SetLevel(level)
+}
+
+func (a kernelLogSinkAdapter) Append(level, source, msg string) {
+	a.store.Append(level, source, msg)
+}
 
 func main() {
 	socketPath := flag.String("socket", "", "IPC endpoint path (Unix socket or Windows Named Pipe)")
@@ -38,12 +67,18 @@ func main() {
 	}
 
 	if *kernelHelper {
+		helperLogStore := diaglog.NewStore(diaglog.DefaultDesktopCapacity, diaglog.LevelInfo)
+		log.SetOutput(io.MultiWriter(os.Stderr, helperLogStore.StdLogWriter("helper")))
+		stopBridge := engine.StartMihomoLogBridge(helperLogStore)
+		defer stopBridge()
+
 		runHelper := func(ctx context.Context) error {
 			mk, err := engine.NewMihomoKernel(*dataDir)
 			if err != nil {
 				return err
 			}
 			ksrv := kernelrpc.NewServer(mk, engine.MihomoVersion, engine.CoreVersion, *dataDir, *socketUID)
+			ksrv.SetLogSink(kernelLogSinkAdapter{store: helperLogStore})
 			log.Printf("chaka-kernel-helper %s (kernelrpc %s, mihomo=%s, privileged=%v) listening on %s",
 				engine.CoreVersion, kernelrpc.ProtocolVersion, engine.MihomoVersion, kernelrpc.IsPrivileged(), *socketPath)
 			err = ksrv.ListenUnixWithOwner(ctx, *socketPath, *socketUID)
@@ -65,6 +100,9 @@ func main() {
 		}
 		return
 	}
+
+	logStore := diaglog.NewStore(diaglog.DefaultDesktopCapacity, diaglog.LevelInfo)
+	log.SetOutput(io.MultiWriter(os.Stderr, logStore.StdLogWriter("core")))
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -97,10 +135,12 @@ func main() {
 		Kernel:         kernel,
 		SysProxy:       sp,
 		ControllerAddr: *controllerAddr,
+		LogStore:       logStore,
 	})
 	if err != nil {
 		log.Fatalf("chaka-daemon init failed: %v", err)
 	}
+	defer ctrl.Close()
 
 	bgCtx, bgCancel := context.WithCancel(ctx)
 	defer bgCancel()

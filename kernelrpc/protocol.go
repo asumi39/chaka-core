@@ -19,7 +19,7 @@ const (
 	// Bump it ONLY when kernelrpc or the mihomo kernel wrapper changes in a way that
 	// requires reinstalling the root helper (it triggers an admin-approved upgrade).
 	// Control-plane-only changes must NOT bump it.
-	HelperVersion = "1.3"
+	HelperVersion = "1.4"
 )
 
 // Kernel is the minimal runtime interface exposed by the privileged helper.
@@ -109,6 +109,30 @@ type DelayResult struct {
 
 type OKResult struct {
 	OK bool `json:"ok"`
+}
+
+// LogEntry mirrors protocol/v1.LogEntry for helper-process diagnostic streaming.
+type LogEntry struct {
+	Seq     uint64 `json:"seq"`
+	Time    string `json:"time"`
+	Level   string `json:"level"`
+	Source  string `json:"source"`
+	Message string `json:"message"`
+}
+
+type LogsParams struct {
+	AfterSeq uint64 `json:"afterSeq,omitempty"`
+	Limit    int    `json:"limit,omitempty"`
+}
+
+type LogsResult struct {
+	Entries  []LogEntry `json:"entries"`
+	NextSeq  uint64     `json:"nextSeq"`
+	LogLevel string     `json:"logLevel"`
+}
+
+type LogLevelParams struct {
+	Level string `json:"level"`
 }
 
 var (

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/asumi39/chaka-core/diaglog"
 	"github.com/asumi39/chaka-core/kernelrpc"
 	"github.com/asumi39/chaka-core/overlay"
 	v1 "github.com/asumi39/chaka-core/protocol/v1"
@@ -23,7 +24,7 @@ import (
 )
 
 const (
-	CoreVersion      = "0.1.6"
+	CoreVersion      = "0.2.0"
 	globalProxyGroup = "GLOBAL"
 )
 
@@ -204,6 +205,12 @@ type Controller struct {
 	groups       []v1.NodeGroup
 	lastError    string
 	listeners    []func(v1.StateSnapshot)
+
+	logStore      *diaglog.Store
+	startedAt     time.Time
+	stopLogBridge func()
+	remoteLogMu   sync.Mutex
+	remoteLogSeq  uint64
 }
 
 // Options configures a new Controller instance.
@@ -218,6 +225,7 @@ type Options struct {
 	SystemTS       *tailscale.SystemDriver
 	ControllerAddr string
 	MobileMode     bool
+	LogStore       *diaglog.Store
 }
 
 // NewController initializes atomic storage, performs crash recovery cleanup for
@@ -258,6 +266,18 @@ func NewController(opts Options) (*Controller, error) {
 	if opts.MobileMode {
 		initialTunnel = v1.TunnelTUN
 	}
+	logStore := opts.LogStore
+	if logStore == nil {
+		if opts.MobileMode {
+			logStore = diaglog.NewStore(diaglog.DefaultMobileCapacity, diaglog.LevelWarn)
+		} else {
+			logStore = diaglog.NewStore(diaglog.DefaultDesktopCapacity, diaglog.LevelInfo)
+		}
+	}
+	var stopBridge func()
+	if _, isStub := opts.Kernel.(*StubKernel); !isStub {
+		stopBridge = StartMihomoLogBridge(logStore)
+	}
 	c := &Controller{
 		dataDir:        opts.DataDir,
 		ownerUID:       opts.OwnerUID,
@@ -271,8 +291,12 @@ func NewController(opts Options) (*Controller, error) {
 		mobileMode:     opts.MobileMode,
 		mode:           v1.ModeRule,
 		tunnelMode:     initialTunnel,
+		logStore:       logStore,
+		startedAt:      time.Now(),
+		stopLogBridge:  stopBridge,
 	}
 	c.loadPersisted()
+	c.logf(diaglog.LevelInfo, "core", "controller initialized (core=%s, mobile=%v, kernel=%s)", CoreVersion, c.mobileMode, c.kernel.Mode())
 	return c, nil
 }
 
@@ -999,6 +1023,7 @@ func (c *Controller) UnbindAccount() v1.StateSnapshot {
 	if wasTUN {
 		kernelrpc.FlushSystemDNSCache()
 	}
+	c.logf(diaglog.LevelInfo, "core", "account unbound (wasTUN=%v)", wasTUN)
 	c.notify(snap)
 	return snap
 }
@@ -1013,6 +1038,7 @@ func (c *Controller) Connect() (v1.StateSnapshot, error) {
 		c.lastError = err.Error()
 		snap := c.snapshotLocked()
 		c.mu.Unlock()
+		c.logf(diaglog.LevelError, "core", "connect rejected: %v", err)
 		return snap, err
 	}
 	setKernelTUNTarget(c.kernel, c.tunnelMode == v1.TunnelTUN)
@@ -1021,6 +1047,7 @@ func (c *Controller) Connect() (v1.StateSnapshot, error) {
 		c.lastError = err.Error()
 		snap := c.snapshotLocked()
 		c.mu.Unlock()
+		c.logf(diaglog.LevelError, "core", "connect rejected: %v", err)
 		return snap, err
 	}
 	cfg, err := c.compileLocked()
@@ -1028,6 +1055,7 @@ func (c *Controller) Connect() (v1.StateSnapshot, error) {
 		c.lastError = err.Error()
 		snap := c.snapshotLocked()
 		c.mu.Unlock()
+		c.logf(diaglog.LevelError, "core", "compile config failed: %v", err)
 		return snap, err
 	}
 	if !c.mobileMode {
@@ -1035,6 +1063,7 @@ func (c *Controller) Connect() (v1.StateSnapshot, error) {
 			c.lastError = err.Error()
 			snap := c.snapshotLocked()
 			c.mu.Unlock()
+			c.logf(diaglog.LevelError, "core", "validate config failed: %v", err)
 			return snap, err
 		}
 	}
@@ -1042,19 +1071,26 @@ func (c *Controller) Connect() (v1.StateSnapshot, error) {
 		c.lastError = err.Error()
 		snap := c.snapshotLocked()
 		c.mu.Unlock()
+		c.logf(diaglog.LevelError, "core", "kernel start failed: %v", err)
 		return snap, err
 	}
 	c.connected = true
 	c.reapplySelectedNodeLocked()
 	if spErr := c.syncSysProxyLocked(); spErr != nil {
 		c.lastError = spErr.Error()
+		c.logf(diaglog.LevelWarn, "sysproxy", "enable failed: %v", spErr)
 	} else {
 		c.lastError = ""
+		if c.tunnelMode == v1.TunnelSystemProxy && !c.mobileMode {
+			c.logf(diaglog.LevelInfo, "sysproxy", "system proxy enabled on 127.0.0.1:%d", c.mixedPort)
+		}
 	}
 	c.saveRuntimeStateLocked()
 	shouldAsyncUpdate := !c.mobileMode && c.autoCheckEnabledLocked() && c.hasAnyUpdateSourceLocked()
+	connMode, connTunnel, connNode := c.mode, c.tunnelMode, c.selectedNode
 	snap := c.snapshotLocked()
 	c.mu.Unlock()
+	c.logf(diaglog.LevelInfo, "core", "connected (mode=%s, tunnel=%s, node=%s)", connMode, connTunnel, connNode)
 	c.notify(snap)
 	if shouldAsyncUpdate {
 		go func() {
@@ -1073,18 +1109,26 @@ func (c *Controller) Disconnect() v1.StateSnapshot {
 	c.sysProxyMu.Lock()
 	defer c.sysProxyMu.Unlock()
 	c.mu.Lock()
+	wasConnected := c.connected
 	wasTUN := c.connected && c.tunnelMode == v1.TunnelTUN && !c.mobileMode
 	c.connected = false
 	c.tunFD = 0
-	_ = c.syncSysProxyLocked()
+	if spErr := c.syncSysProxyLocked(); spErr != nil {
+		c.logf(diaglog.LevelWarn, "sysproxy", "disable failed: %v", spErr)
+	}
 	c.saveRuntimeStateLocked()
-	_ = c.kernel.Stop()
+	if stopErr := c.kernel.Stop(); stopErr != nil {
+		c.logf(diaglog.LevelWarn, "core", "kernel stop error: %v", stopErr)
+	}
 	c.saveRuntimeStateLocked()
 	chownTreeIfRoot(c.dataDir, c.ownerUID)
 	snap := c.snapshotLocked()
 	c.mu.Unlock()
 	if wasTUN {
 		kernelrpc.FlushSystemDNSCache()
+	}
+	if wasConnected {
+		c.logf(diaglog.LevelInfo, "core", "disconnected (wasTUN=%v)", wasTUN)
 	}
 	c.notify(snap)
 	return snap
@@ -1118,6 +1162,7 @@ func (c *Controller) SetMode(p v1.SetModeParams) (v1.StateSnapshot, error) {
 			c.lastError = err.Error()
 			snap := c.snapshotLocked()
 			c.mu.Unlock()
+			c.logf(diaglog.LevelWarn, "core", "setMode rejected: %v", err)
 			return snap, err
 		}
 		nextTunnel = p.TunnelMode
@@ -1157,8 +1202,10 @@ func (c *Controller) SetMode(p v1.SetModeParams) (v1.StateSnapshot, error) {
 
 	if err != nil {
 		c.lastError = err.Error()
+		c.logf(diaglog.LevelError, "core", "setMode(%s/%s) failed: %v", nextMode, nextTunnel, err)
 	} else {
 		c.lastError = ""
+		c.logf(diaglog.LevelInfo, "core", "mode updated: %s/%s", nextMode, nextTunnel)
 	}
 	c.saveRuntimeStateLocked()
 	leftTUN := prevTunnel == v1.TunnelTUN && nextTunnel == v1.TunnelSystemProxy && err == nil

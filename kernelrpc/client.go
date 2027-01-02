@@ -128,6 +128,21 @@ func (c *Client) Delay(name, url string) (int, error) {
 	return out.Delay, nil
 }
 
+// Logs pulls buffered log entries from the privileged helper since afterSeq.
+func (c *Client) Logs(ctx context.Context, afterSeq uint64, limit int) (LogsResult, error) {
+	var out LogsResult
+	if err := c.call(ctx, "kernel.logs", LogsParams{AfterSeq: afterSeq, Limit: limit}, &out, 800*time.Millisecond); err != nil {
+		return LogsResult{}, err
+	}
+	return out, nil
+}
+
+// SetLogLevel updates the privileged helper's minimum captured log level.
+func (c *Client) SetLogLevel(ctx context.Context, level string) error {
+	var out OKResult
+	return c.call(ctx, "kernel.setLogLevel", LogLevelParams{Level: level}, &out, 800*time.Millisecond)
+}
+
 func (c *Client) call(ctx context.Context, method string, params any, result any, timeout time.Duration) error {
 	if c == nil || c.socketPath == "" {
 		return fmt.Errorf("kernelrpc: helper socket not configured")

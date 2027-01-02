@@ -230,6 +230,25 @@ func (s *Server) Dispatch(ctx context.Context, raw []byte) (resp v1.Response) {
 			return errResp(req.ID, "update_config_failed", err.Error())
 		}
 		return ok(info)
+	case "logs.tail":
+		var p v1.LogsTailParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return errResp(req.ID, "bad_params", err.Error())
+		}
+		return ok(s.ctrl.LogsTail(p))
+	case "logs.clear":
+		s.ctrl.LogsClear()
+		return ok(map[string]bool{"ok": true})
+	case "logs.setLevel":
+		var p v1.LogsSetLevelParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return errResp(req.ID, "bad_params", err.Error())
+		}
+		lvl, err := s.ctrl.SetLogLevel(p.Level)
+		if err != nil {
+			return errResp(req.ID, "bad_params", err.Error())
+		}
+		return ok(map[string]string{"logLevel": lvl})
 	default:
 		return errResp(req.ID, "method_not_found", fmt.Sprintf("unknown method %q", req.Method))
 	}

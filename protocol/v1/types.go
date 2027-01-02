@@ -302,3 +302,48 @@ type DiagResult struct {
 	ServerTime   string `json:"serverTimeIso,omitempty"`
 	ErrorMessage string `json:"errorMessage,omitempty"`
 }
+
+// LogEntry represents one structured, redacted entry in the diagnostic log ring buffer.
+type LogEntry struct {
+	Seq     uint64 `json:"seq"`
+	Time    string `json:"time"`
+	Level   string `json:"level"`  // debug | info | warn | error
+	Source  string `json:"source"` // core | mihomo | sub | tailscale | sysproxy | helper | updater | ipc
+	Message string `json:"message"`
+}
+
+type LogsTailParams struct {
+	AfterSeq uint64 `json:"afterSeq,omitempty"`
+	Limit    int    `json:"limit,omitempty"`
+	Level    string `json:"level,omitempty"`
+	Source   string `json:"source,omitempty"`
+}
+
+type LogsSetLevelParams struct {
+	Level string `json:"level"`
+}
+
+type RuntimeStats struct {
+	CoreVersion    string `json:"coreVersion"`
+	GOOS           string `json:"goos"`
+	GOARCH         string `json:"goarch"`
+	PID            int    `json:"pid"`
+	UptimeSeconds  int64  `json:"uptimeSeconds"`
+	HeapAllocBytes int64  `json:"heapAllocBytes"`
+	HeapSysBytes   int64  `json:"heapSysBytes"`
+	NumGC          int64  `json:"numGC"`
+	Goroutines     int64  `json:"goroutines"`
+	GOMAXPROCS     int64  `json:"gomaxprocs"`
+	UploadBytes    int64  `json:"uploadBytes"`
+	DownloadBytes  int64  `json:"downloadBytes"`
+	Connections    int64  `json:"connections"`
+	MobileMode     bool   `json:"mobileMode"`
+}
+
+type LogsResult struct {
+	Entries  []LogEntry    `json:"entries"`
+	NextSeq  uint64        `json:"nextSeq"`
+	Dropped  uint64        `json:"dropped,omitempty"`
+	LogLevel string        `json:"logLevel"`
+	Stats    *RuntimeStats `json:"stats,omitempty"`
+}

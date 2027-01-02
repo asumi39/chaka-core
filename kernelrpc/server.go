@@ -20,6 +20,13 @@ type homeDirSetter interface {
 	SetHomeDir(dir string) error
 }
 
+// LogSink captures helper-process log lines and exposes them over kernel.logs.
+type LogSink interface {
+	Tail(afterSeq uint64, limit int) ([]LogEntry, uint64, string)
+	SetLevel(level string) (string, error)
+	Append(level, source, msg string)
+}
+
 // Server exposes a Kernel exclusively over a local Unix domain socket.
 type Server struct {
 	kernel        Kernel
@@ -27,6 +34,7 @@ type Server struct {
 	coreVersion   string
 	dataDir       string
 	socketUID     int
+	logSink       LogSink
 
 	mu            sync.Mutex
 	running       bool
@@ -46,6 +54,22 @@ func NewServer(kernel Kernel, mihomoVersion, coreVersion, dataDir string, socket
 		socketUID:     socketUID,
 		activeDataDir: dataDir,
 		activeUID:     socketUID,
+	}
+}
+
+// SetLogSink installs an optional LogSink exposed via kernel.logs and kernel.setLogLevel.
+func (s *Server) SetLogSink(sink LogSink) {
+	s.mu.Lock()
+	s.logSink = sink
+	s.mu.Unlock()
+}
+
+func (s *Server) logHelper(level, msg string) {
+	s.mu.Lock()
+	sink := s.logSink
+	s.mu.Unlock()
+	if sink != nil {
+		sink.Append(level, "helper", msg)
 	}
 }
 
@@ -139,9 +163,11 @@ func (s *Server) dispatchWithPeer(raw []byte, peerUID int, hasPeerCred bool) (re
 		}
 		effDir, effUID, err := s.applyRequestDataDir(p.DataDir, peerUID, hasPeerCred)
 		if err != nil {
+			s.logHelper("error", fmt.Sprintf("kernel.start invalid dataDir: %v", err))
 			return errResp(req.ID, "invalid_data_dir", err.Error())
 		}
 		if err := s.kernel.Start(p.YAML); err != nil {
+			s.logHelper("error", fmt.Sprintf("kernel.start failed: %v", err))
 			return errResp(req.ID, "start_failed", err.Error())
 		}
 		s.mu.Lock()
@@ -151,6 +177,7 @@ func (s *Server) dispatchWithPeer(raw []byte, peerUID int, hasPeerCred bool) (re
 		s.armOwnerWatchLocked(p.OwnerPID)
 		s.mu.Unlock()
 		chownMihomoArtifacts(effDir, effUID)
+		s.logHelper("info", fmt.Sprintf("kernel started (ownerPid=%d)", p.OwnerPID))
 		return ok(OKResult{OK: true})
 	case "kernel.reload":
 		var p ConfigParams
@@ -159,9 +186,11 @@ func (s *Server) dispatchWithPeer(raw []byte, peerUID int, hasPeerCred bool) (re
 		}
 		effDir, effUID, err := s.applyRequestDataDir(p.DataDir, peerUID, hasPeerCred)
 		if err != nil {
+			s.logHelper("error", fmt.Sprintf("kernel.reload invalid dataDir: %v", err))
 			return errResp(req.ID, "invalid_data_dir", err.Error())
 		}
 		if err := s.kernel.Reload(p.YAML); err != nil {
+			s.logHelper("error", fmt.Sprintf("kernel.reload failed: %v", err))
 			return errResp(req.ID, "reload_failed", err.Error())
 		}
 		s.mu.Lock()
@@ -172,6 +201,7 @@ func (s *Server) dispatchWithPeer(raw []byte, peerUID int, hasPeerCred bool) (re
 		}
 		s.mu.Unlock()
 		chownMihomoArtifacts(effDir, effUID)
+		s.logHelper("info", "kernel reloaded")
 		return ok(OKResult{OK: true})
 	case "kernel.stop":
 		s.mu.Lock()
@@ -187,8 +217,10 @@ func (s *Server) dispatchWithPeer(raw []byte, peerUID int, hasPeerCred bool) (re
 			FlushSystemDNSCache()
 		}
 		if err != nil {
+			s.logHelper("error", fmt.Sprintf("kernel.stop failed: %v", err))
 			return errResp(req.ID, "stop_failed", err.Error())
 		}
+		s.logHelper("info", "kernel stopped")
 		return ok(OKResult{OK: true})
 	case "kernel.setModeFast":
 		var p ModeParams
@@ -223,6 +255,37 @@ func (s *Server) dispatchWithPeer(raw []byte, peerUID int, hasPeerCred bool) (re
 			return errResp(req.ID, "delay_failed", err.Error())
 		}
 		return ok(DelayResult{Delay: d})
+	case "kernel.logs":
+		var p LogsParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return errResp(req.ID, "bad_params", err.Error())
+		}
+		s.mu.Lock()
+		sink := s.logSink
+		s.mu.Unlock()
+		if sink == nil {
+			return ok(LogsResult{Entries: []LogEntry{}, NextSeq: 0, LogLevel: "info"})
+		}
+		entries, nextSeq, level := sink.Tail(p.AfterSeq, p.Limit)
+		if entries == nil {
+			entries = []LogEntry{}
+		}
+		return ok(LogsResult{Entries: entries, NextSeq: nextSeq, LogLevel: level})
+	case "kernel.setLogLevel":
+		var p LogLevelParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return errResp(req.ID, "bad_params", err.Error())
+		}
+		s.mu.Lock()
+		sink := s.logSink
+		s.mu.Unlock()
+		if sink == nil {
+			return ok(OKResult{OK: true})
+		}
+		if _, err := sink.SetLevel(p.Level); err != nil {
+			return errResp(req.ID, "bad_params", err.Error())
+		}
+		return ok(OKResult{OK: true})
 	default:
 		return errResp(req.ID, "method_not_found", fmt.Sprintf("unknown kernelrpc method %q", req.Method))
 	}

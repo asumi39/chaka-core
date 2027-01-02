@@ -5,12 +5,16 @@ package mobile
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"log"
+	"os"
 	"runtime"
 	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/asumi39/chaka-core/diaglog"
 	"github.com/asumi39/chaka-core/engine"
 	"github.com/asumi39/chaka-core/ipc"
 	v1 "github.com/asumi39/chaka-core/protocol/v1"
@@ -92,6 +96,9 @@ func Init(dataDir string, memoryLimitMB int64) error {
 		ConfigureMobileMemory(memoryLimitMB)
 	}
 
+	logStore := diaglog.NewStore(diaglog.DefaultMobileCapacity, diaglog.LevelWarn)
+	log.SetOutput(io.MultiWriter(os.Stderr, logStore.StdLogWriter("core")))
+
 	// Use dataDir as mihomo home so isolated tailnets/<id> state-dirs satisfy mihomo's subpath check.
 	kernel, err := engine.NewMihomoKernel(dataDir)
 	if err != nil {
@@ -104,6 +111,7 @@ func Init(dataDir string, memoryLimitMB int64) error {
 		DataDir:    dataDir,
 		Kernel:     kernel,
 		MobileMode: true,
+		LogStore:   logStore,
 	})
 	if err != nil {
 		return err
@@ -220,6 +228,7 @@ func Shutdown() {
 	}
 	if c != nil {
 		c.Disconnect()
+		c.Close()
 	}
 	// Host-app handoff: collect the discarded offline controller/YAML state
 	// and return Go heap pages to the OS so phys_footprint drops immediately.

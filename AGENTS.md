@@ -8,7 +8,7 @@
 
 | Repository | Visibility | Stack | Status |
 | --- | --- | --- | --- |
-| `asumi39/chaka-core` | Public (MIT) | Go 1.24 · `mihomo v1.19.36` · `sing-tun@v0.4.30` | **Production · `v0.1.6`** |
+| `asumi39/chaka-core` | Public (MIT) | Go 1.24 · `mihomo v1.19.36` · `sing-tun@v0.4.30` | **Production · `v0.2.0`** |
 | `asumi39/chaka-macos` | Public (MIT) | SwiftPM · SwiftUI · AppKit · WKWebView | **Production · `v0.1.4` (`main`)** |
 | `asumi39/chaka-windows` | Public (MIT) | .NET 8 · WinUI 3 (`ARM64` + `x64`) · WebView2 · Inno Setup 6 | **Preview · `v0.1.2`** |
 | `asumi39/chaka-linux` | Public (MIT) | Rust · GTK4 / Libadwaita · systemd | Scaffold |
@@ -39,22 +39,23 @@
 
 - `cmd/chaka-daemon/`: Daemon entrypoint (`main.go`) plus Windows SCM service host (`service_windows.go`, `service_other.go`) for `ChakaKernelHelper`.
 - `protocol/v1/`: Stable client-daemon JSON-RPC contract (`types.go`, `SPEC.md`). Includes `VersionInfo.{BinarySHA256,PID}`, `StateSnapshot.Helper`, `core.shutdown`, and `UpdateInfo`.
-- `kernelrpc/`: Frozen privileged helper RPC (`ProtocolVersion = "1.0"`, `HelperVersion = "1.3"`, owner-PID watchdog `watch_windows.go`/`watch_other.go`):
-  - `protocol.go`, `server.go`, `client.go`
+- `kernelrpc/`: Frozen privileged helper RPC (`ProtocolVersion = "1.0"`, `HelperVersion = "1.4"`, owner-PID watchdog `watch_windows.go`/`watch_other.go`):
+  - `protocol.go`, `server.go`, `client.go` (includes `kernel.logs` and `kernel.setLogLevel`)
   - Dual transport: `transport_unix.go` (`AF_UNIX`) and `transport_windows.go` (Named Pipe via `go-winio`)
-  - Privilege check: `priv_unix.go` and `priv_windows.go` (`IsElevated()`)
-  - OS DNS cache flush: `dns_darwin.go` (`dscacheutil -flushcache` + root `killall -HUP mDNSResponder`), `dns_windows.go` (`dnsapi.dll` `DnsFlushResolverCache`), `dns_other.go`
+  - Privilege check: `priv_unix.go`, `priv_linux.go` (root or `CAP_NET_ADMIN` in `/proc/self/status`), and `priv_windows.go` (`IsElevated()`)
+  - OS DNS cache flush: `dns_darwin.go` (`dscacheutil -flushcache` + root `killall -HUP mDNSResponder`), `dns_linux.go` (`resolvectl flush-caches`), `dns_windows.go` (`dnsapi.dll` `DnsFlushResolverCache`), `dns_other.go`
+- `diaglog/`: Bounded, secret-redacting ring buffer (`Store`, `Redact`, `StdLogWriter`) with lock-free atomic level filtering (never mutating mihomo's global log level).
 - `engine/`:
-  - `engine.go`, `storage.go`, `update.go`: Core orchestration, persistence, periodic runtime sync, update state.
-  - `hybrid_kernel.go`: Delegates privileged TUN operations to `kernelrpc` while keeping control plane unprivileged.
-  - `mihomo_kernel.go` / `mihomo_kernel_stub.go`: Embedded `mihomo` lifecycle (`with_gvisor` build tag).
-- `ipc/`: Client-facing JSON-RPC server (`server.go`, `transport_unix.go`, `transport_windows.go`).
-- `sysproxy/`: System proxy management (`sysproxy_darwin.go` via `networksetup` across all enabled services with bypass clearing, `sysproxy_windows.go` via WinINet `INTERNET_OPTION_PER_CONNECTION_OPTION` + `ProxyServer`/`ProxyOverride` cleanup, `sysproxy_other.go`).
+  - `engine.go`, `storage.go`, `update.go`, `logs.go`: Core orchestration, persistence, periodic runtime sync, update state, `LogsTail`/`LogsClear`/`SetLogLevel`, and `RuntimeStats`.
+  - `hybrid_kernel.go`: Delegates privileged TUN operations and remote helper log pulls to `kernelrpc` while keeping control plane unprivileged.
+  - `mihomo_kernel.go` / `mihomo_kernel_stub.go` / `mihomo_logs.go`: Embedded `mihomo` lifecycle and safe log bridge (`with_gvisor` build tag).
+- `ipc/`: Client-facing JSON-RPC server (`server.go`, `transport_unix.go`, `transport_windows.go`) including `logs.tail`, `logs.clear`, `logs.setLevel`.
+- `sysproxy/`: System proxy management (`sysproxy_darwin.go` via `networksetup` across all enabled services with bypass clearing, `sysproxy_linux.go` via GNOME `gsettings` and KDE `kwriteconfig6`/`kwriteconfig5` + D-Bus reload, `sysproxy_windows.go` via WinINet `INTERNET_OPTION_PER_CONNECTION_OPTION` + `ProxyServer`/`ProxyOverride` cleanup, `sysproxy_other.go`).
 - `tailscale/`: Official Tailscale OAuth driver (`oauth.go`, `oauth_driver.go`, `oauth_stub.go`), multi-tailnet manager (`manager.go`), and optional system `tailscaled` detection (`system.go`).
 - `sub/`: Bootstrap, runtime JSON fetch, fallback origin handling, and HTTP 426 minimum-version handling (`client.go`).
 - `updater/`: Semver comparison (`semver.go`) and manifest / GitHub Releases checker (`checker.go`). Prefers `.zip` on `darwin`/`windows`, matches arch tokens (`amd64`/`arm64`), and resolves per-asset checksums from `SHA256SUMS.txt`.
 - `overlay/`: Proxy overlay & routing rules (`overlay.go`).
-- `mobile/`: `gomobile` entrypoint (`mobile.go`) for Android `.aar` / iOS `.xcframework`, including `ConfigureMobileMemory(36)` (`GOGC=50`, `GOMAXPROCS<=2` on iOS), `FreeOSMemory()` on `Stop()`/`Shutdown()`, and `RuntimeStatsJSON()` diagnostics export.
+- `mobile/`: `gomobile` entrypoint (`mobile.go`) for Android `.aar` / iOS `.xcframework`, including `ConfigureMobileMemory(36)` (`GOGC=50`, `GOMAXPROCS<=2` on iOS), `FreeOSMemory()` on `Stop()`/`Shutdown()`, mobile `diaglog.Store` (`400`/`warn`), and `RuntimeStatsJSON()` diagnostics export.
 - `brand/`: V2-2d SVG sources, `tokens.json`, and `export_assets.py`.
 
 ## Build, Test & Cross-Compile Commands
@@ -78,16 +79,16 @@ GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build -tags with_gvisor -trimpath -ld
 ## Known Pitfalls & Lessons Learned
 
 1. **Never call `hub.ApplyConfig(idle)` in `MihomoKernel.Stop()`**: It mutates mihomo's global log level concurrently and triggers data races. Directly close `route`, `dns`, `HTTP/SOCKS/Mixed` listeners and call `ReCreateTun(LC.Tun{Enable: false})` via `releaseListeners()`, then flush OS DNS cache.
-2. **Lock ordering for Proxy Guard vs. `Disconnect()`**: Always serialize under `sysProxyMu` with lock order `sysProxyMu -> mu` so Proxy Guard can never re-enable system proxy while disconnecting or shutting down.
-3. **Always clear untracked loopback proxy entries on disable**: `DarwinManager.Disable()` also clears active interfaces pointing at Chaka's proxy port (`127.0.0.1:7893`) without disturbing unrelated ports (e.g. `7890`).
-4. **macOS `AF_UNIX` 104-byte socket path limit**: `t.TempDir()` is too long on macOS; use `os.MkdirTemp("/tmp", "ck-*")` in socket tests.
-5. **Never pipe `go test` into `grep` without `set -euo pipefail`**: Doing so masks test failures and race detector exits.
-6. **Do not bump `kernelrpc.HelperVersion` for UI-only or control-plane changes**: Only bump `HelperVersion` (currently `"1.3"`) when the privileged helper binary's behavior or RPC contract actually changes.
-7. **`sing-tun@v0.4.30` embeds `wintun.dll` for both `amd64` and `arm64`**: No external `wintun.dll` needs to be shipped with Windows builds.
+2. **Never call `mlog.SetLevel()` dynamically**: mihomo's global `log.level` is unsynchronized; gate log capture atomically inside `diaglog.Store`.
+3. **Lock ordering for Proxy Guard vs. `Disconnect()`**: Always serialize under `sysProxyMu` with lock order `sysProxyMu -> mu` so Proxy Guard can never re-enable system proxy while disconnecting or shutting down.
+4. **Always clear untracked loopback proxy entries on disable**: `DarwinManager.Disable()` and `LinuxManager.Disable()` also clear active interfaces/DE settings pointing at Chaka's proxy port (`127.0.0.1:7893`) without disturbing unrelated ports (e.g. `7890`).
+5. **macOS `AF_UNIX` 104-byte socket path limit**: `t.TempDir()` is too long on macOS; use `os.MkdirTemp("/tmp", "ck-*")` in socket tests.
+6. **Never pipe `go test` into `grep` without `set -euo pipefail`**: Doing so masks test failures and race detector exits.
+7. **Do not bump `kernelrpc.HelperVersion` for UI-only or control-plane changes**: Only bump `HelperVersion` (currently `"1.4"`) when the privileged helper binary's behavior or RPC contract actually changes.
+8. **`sing-tun@v0.4.30` embeds `wintun.dll` for both `amd64` and `arm64`**: No external `wintun.dll` needs to be shipped with Windows builds.
 
 ## Current Status & Next Steps
 
-- **HEAD status**: `v0.1.6` patch release — tunes iOS GC/memory (`ConfigureMobileMemory(36)`, `GOGC=50`, `GOMAXPROCS<=2` on iOS, `runtime.GC()` + `debug.FreeOSMemory()` on `Stop()`/`Shutdown()`), streams rule-provider prefetch to disk, adds `sanitizeMobileConfig` (lazy `>= 900s` health checks, `>= 86400s` provider/rule-set intervals, `select` group `interval` removal, disabling `tcp-concurrent`/`geo-auto-update`/`ntp`/unused inbounds/bbolt `profile` persistence/`parse-pure-ip` sniffing, `log-level: error`), skips in-extension background subscription refresh in `MobileMode`, adds `172.19.0.2` to mobile TUN system DNS blacklist, skips `LookPath("tailscale")` on iOS/Android, and exports `mobile.RuntimeStatsJSON()` + `engine.TrafficStats()` diagnostics.
+- **HEAD status**: `v0.2.0` feature release — adds `diaglog` secret-redacting ring buffer, safe `mihomo` log bridge, `logs.tail`/`logs.clear`/`logs.setLevel` RPCs with live `RuntimeStats`, privileged helper `kernel.logs`/`kernel.setLogLevel` (`HelperVersion = "1.4"`), Linux desktop `sysproxy` (GNOME + KDE), Linux `resolvectl` DNS cache flush, and Linux `CAP_NET_ADMIN` detection.
 - **Next steps**:
-  - Address any real-device feedback from Windows ARM64 testing (`ChakaKernelHelper` SCM service, WinINet proxy cleanup, `DnsFlushResolverCache`).
-  - Keep `mobile/` API surface ready for `chaka-android` (`ChakaCore.aar`) and `chaka-ios` (`ChakaCore.xcframework`).
+  - Sync all five native clients (`chaka-macos`, `chaka-windows`, `chaka-android`, `chaka-ios`, `chaka-linux`) to `v0.2.0` with hidden real-time debug log consoles and full Linux parity.

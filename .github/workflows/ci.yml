@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  CHAKA_VERSION: "0.1.6"
+  CHAKA_VERSION: "0.2.0"
 
 jobs:
   build:
@@ -162,10 +162,10 @@ jobs:
           rows = "\n".join(f"| `{name}` | {plat} | `{sums[name]}` |" for name, plat in files)
           notes = f"""## Highlights
 
-          - **Patch release `v{ver}`** (major.minor compatible with `0.1.x` clients — no version bump required in untouched client repositories).
-          - **iOS thermal & GC/memory stability**: Tuned `GOGC` to `50` with `DefaultIOSMemoryLimitMB = 36` and `GOMAXPROCS<=2` on iOS; added `runtime.GC()` + `debug.FreeOSMemory()` on `Stop()`/`Shutdown()` so host-app handoff releases heap pages immediately; streamed rule-provider prefetch to disk (`engine/prefetch.go`).
-          - **Mobile FD config sanitization & quiet extension lifecycle**: Added `sanitizeMobileConfig` (lazy `>= 900s` health checks, `>= 86400s` provider/rule-set intervals, `select` group `interval` removal, disabling `tcp-concurrent`, `geo-auto-update`, `ntp`, unused inbound ports, bbolt `profile` persistence, `parse-pure-ip` sniffing, and lowering mobile FD `log-level` to `error`), skipped in-extension background subscription refresh in `MobileMode`, added `172.19.0.2` to mobile TUN system DNS blacklist (`engine/mihomo_kernel.go`), and skipped `LookPath("tailscale")` on iOS/Android (`tailscale/system.go`).
-          - **Runtime diagnostics export**: Added `mobile.RuntimeStatsJSON()` and `engine.TrafficStats()` (heap, GC count/pauses, goroutines, proxied bytes, live connection count).
+          - **Feature release `v{ver}`** (synchronized `0.2.x` milestone across all Chaka clients).
+          - **Real-time diagnostic log console backend (`diaglog` + `logs.*` RPCs)**: Added bounded, secret-redacting ring buffer (`diaglog.Store`) with lock-free atomic level filtering (never mutates mihomo's unsynchronized global log level), safe `mihomo` log bridge (`StartMihomoLogBridge`), `logs.tail` / `logs.clear` / `logs.setLevel` JSON-RPC v1 endpoints, and live `RuntimeStats` (Go heap, GC count, goroutines, PID, uptime, proxied bytes, connections).
+          - **Privileged helper log streaming (`kernelrpc HelperVersion 1.4`)**: Added `kernel.logs` and `kernel.setLogLevel` RPCs so desktop debug consoles merge helper and `mihomo` TUN logs in one timeline.
+          - **Full Linux desktop core support**: Added `sysproxy/sysproxy_linux.go` (GNOME `gsettings` + KDE `kwriteconfig6`/`kwriteconfig5` + D-Bus scheduler reload with untracked loopback cleanup), `kernelrpc/dns_linux.go` (`resolvectl flush-caches`), and `kernelrpc/priv_linux.go` (`CAP_NET_ADMIN` effective capability detection from `/proc/self/status`).
           - **Embedded `MetaCubeX/mihomo` `v1.19.36`** built with `CGO_ENABLED=0 -tags with_gvisor -trimpath -ldflags "-s -w"`.
           - **Zero hardcoded backend domains**: dynamic `chaka://auth?base=<origin>&token=<token>` onboarding, HTTP `308` handling, probe-before-commit `api_base` migration, and `fallback_bases` failover.
 

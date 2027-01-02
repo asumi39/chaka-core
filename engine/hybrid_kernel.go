@@ -334,3 +334,25 @@ func (h *HybridKernel) Delay(name, url string) (int, error) {
 	}
 	return h.local.Delay(name, url)
 }
+
+// PullRemoteLogs fetches helper logs since afterSeq with a short timeout.
+func (h *HybridKernel) PullRemoteLogs(afterSeq uint64, limit int) ([]kernelrpc.LogEntry, uint64, error) {
+	if h.remote == nil || h.remote.SocketPath() == "" {
+		return nil, afterSeq, nil
+	}
+	res, err := pullRemoteWithTimeout(h.remote, afterSeq, limit)
+	if err != nil {
+		return nil, afterSeq, err
+	}
+	return res.Entries, res.NextSeq, nil
+}
+
+// SetRemoteLogLevel forwards log-level changes to the privileged helper on a best-effort basis.
+func (h *HybridKernel) SetRemoteLogLevel(level string) {
+	if h.remote == nil || h.remote.SocketPath() == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+	defer cancel()
+	_ = h.remote.SetLogLevel(ctx, level)
+}
